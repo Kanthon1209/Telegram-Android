@@ -23,6 +23,8 @@ public final class KgramAuthPolicyTest {
         testPhoneValidation();
         testParseLoginAccount();
         testOfficialTestBackendIsHidden();
+        testHasLoginSlideIsNullSafe();
+        testStandaloneKgramLoginIsTheUnauthenticatedPath();
         testDemoOffStillRejectsSuperCodeUnlessProductionOpen();
         testProductionRegistrationUsesEnteredCodeNeverInjectsDemo();
         testProductionOpenDoesNotSubstituteDemoWhenCodeMissing();
@@ -116,6 +118,23 @@ public final class KgramAuthPolicyTest {
         assertEquals("请输入有效账号（手机号）", p.invalidLoginAccountMessage());
     }
 
+    private static void testHasLoginSlideIsNullSafe() {
+        assertFalse("null array must not throw", KgramAuthPolicy.hasLoginSlide(null, 0));
+        Object[] empty = new Object[19];
+        assertFalse("uninitialized views[0] is not a slide", KgramAuthPolicy.hasLoginSlide(empty, 0));
+        assertFalse("negative index", KgramAuthPolicy.hasLoginSlide(empty, -1));
+        assertFalse("past the end", KgramAuthPolicy.hasLoginSlide(empty, 19));
+        empty[0] = new Object();
+        assertTrue("initialized slot is usable", KgramAuthPolicy.hasLoginSlide(empty, 0));
+        assertFalse("other slots still empty", KgramAuthPolicy.hasLoginSlide(empty, 1));
+    }
+
+    private static void testStandaloneKgramLoginIsTheUnauthenticatedPath() {
+        KgramAuthPolicy p = KgramAuthPolicy.app();
+        assertTrue("OpenIM must skip official phone login", p.shouldSkipOfficialPhoneLogin());
+        assertTrue("unauthenticated start must open KgramLoginActivity", p.shouldStartStandaloneKgramLogin());
+    }
+
     private static void testOfficialTestBackendIsHidden() {
         KgramAuthPolicy p = KgramAuthPolicy.app();
         assertFalse("OpenIM builds must not show official Test Backend",
@@ -163,6 +182,15 @@ public final class KgramAuthPolicyTest {
         assertTrue("LoginActivity must skip official phone login for kgram",
                 login.contains("shouldOpenKgramAccountPasswordLogin")
                         && login.contains("openKgramAccountPasswordLogin"));
+        assertTrue("isCustomKeyboardVisible must null-check uninitialized views",
+                login.contains("KgramAuthPolicy.hasLoginSlide(views, currentViewNum)")
+                        && login.contains("isCustomKeyboardVisible"));
+        assertTrue("onResume must null-check views before onResume()",
+                login.contains("KgramAuthPolicy.hasLoginSlide(views, currentViewNum)")
+                        && login.contains("views[currentViewNum].onResume()"));
+        assertTrue("onConfigurationChanged must null-check views",
+                login.contains("onConfigurationChanged")
+                        && login.contains("KgramAuthPolicy.hasLoginSlide(views, currentViewNum)"));
         assertTrue("LoginActivity must hide Test Backend when OpenIM is on",
                 login.contains("!KgramServerConfig.USE_OPENIM_AUTH")
                         && login.contains("allowTestBackend"));
@@ -232,6 +260,18 @@ public final class KgramAuthPolicyTest {
         assertTrue("profile debug Test Backend row hidden for OpenIM",
                 profile.contains("switchBackendRow = rowCount++")
                         && profile.contains("!org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH"));
+
+        String launch = read(root, "TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java");
+        assertTrue("LaunchActivity must start KgramLoginActivity directly when unauthenticated",
+                launch.contains("startKgramAccountPasswordLoginAndFinish")
+                        && launch.contains("KgramLoginActivity.class")
+                        && launch.contains("shouldStartStandaloneKgramLogin"));
+        assertTrue("cold-start must not put LoginActivity on the stack when standalone login starts",
+                launch.contains("if (!startKgramAccountPasswordLoginAndFinish())")
+                        && launch.contains("addFragmentToStack(getClientNotActivatedFragment())"));
+        assertTrue("logout must also start standalone Kgram login",
+                launch.contains("KgramSession.clear")
+                        && launch.contains("if (!startKgramAccountPasswordLoginAndFinish())"));
     }
 
     private static String read(Path root, String rel) throws IOException {
