@@ -914,6 +914,9 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
     }
 
     private boolean isCustomKeyboardVisible() {
+        if (!KgramAuthPolicy.hasLoginSlide(views, currentViewNum)) {
+            return false;
+        }
         return views[currentViewNum].hasCustomKeyboard() && !isCustomKeyboardForceDisabled();
     }
 
@@ -1022,14 +1025,16 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             AndroidUtilities.requestAltFocusable(getParentActivity(), classGuid);
         }
 
-        if (currentViewNum >= 0 && currentViewNum < views.length) {
+        if (KgramAuthPolicy.hasLoginSlide(views, currentViewNum)) {
             views[currentViewNum].onResume();
         }
     }
 
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
-        setCustomKeyboardVisible(views[currentViewNum].hasCustomKeyboard(), false);
+        if (KgramAuthPolicy.hasLoginSlide(views, currentViewNum)) {
+            setCustomKeyboardVisible(views[currentViewNum].hasCustomKeyboard(), false);
+        }
         if (phoneNumberConfirmView != null) {
             phoneNumberConfirmView.dismiss();
         }

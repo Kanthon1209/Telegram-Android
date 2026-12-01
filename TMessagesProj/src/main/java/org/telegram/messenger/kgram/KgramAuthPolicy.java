@@ -97,6 +97,25 @@ public final class KgramAuthPolicy {
         return KgramServerConfig.USE_OPENIM_AUTH;
     }
 
+    /**
+     * Unauthenticated start should open {@code KgramLoginActivity} directly
+     * and must not put an incomplete official {@code LoginActivity} on the
+     * fragment stack (its slide views are never created on this path).
+     */
+    public boolean shouldStartStandaloneKgramLogin() {
+        return shouldSkipOfficialPhoneLogin();
+    }
+
+    /**
+     * True when LoginActivity may safely touch {@code views[currentViewNum]}.
+     * If createView returned before allocating slides, the slots are null
+     * and callers must not dereference them.
+     */
+    public static boolean hasLoginSlide(Object[] views, int currentViewNum) {
+        return views != null && currentViewNum >= 0 && currentViewNum < views.length
+                && views[currentViewNum] != null;
+    }
+
     public boolean loginShowsAccountField() {
         return true;
     }
