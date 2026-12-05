@@ -159,18 +159,18 @@ public final class OpenIMImClient {
         });
     }
 
-    public static void sendTextAsync(String imToken, String recvID, String senderNickname, String text, String clientMsgID, Callback<JSONObject> cb) {
+    public static void sendTextAsync(String imToken, String sendID, String recvID, String senderNickname, String text, String clientMsgID, Callback<JSONObject> cb) {
         EXEC.execute(() -> {
             try {
-                cb.onDone(sendText(imToken, recvID, senderNickname, text, clientMsgID));
+                cb.onDone(sendText(imToken, sendID, recvID, senderNickname, text, clientMsgID));
             } catch (Exception e) {
                 cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
             }
         });
     }
 
-    public static void sendTextAsync(String imToken, String recvID, String senderNickname, String text, Callback<JSONObject> cb) {
-        sendTextAsync(imToken, recvID, senderNickname, text, null, cb);
+    public static void sendTextAsync(String imToken, String sendID, String recvID, String senderNickname, String text, Callback<JSONObject> cb) {
+        sendTextAsync(imToken, sendID, recvID, senderNickname, text, null, cb);
     }
 
     /** Official friend request as the token subject. Does not force-add the peer. */
@@ -552,34 +552,52 @@ public final class OpenIMImClient {
         }
     }
 
-    public static ApiResult<JSONObject> sendText(String imToken, String recvID, String senderNickname, String text) throws Exception {
-        return sendText(imToken, recvID, senderNickname, text, null);
+    public static ApiResult<JSONObject> sendText(String imToken, String sendID, String recvID, String senderNickname, String text) throws Exception {
+        return sendText(imToken, sendID, recvID, senderNickname, text, null);
     }
 
     /**
-     * Send a 1:1 text message through the kgram gateway. The gateway authenticates
-     * the user IM token and forces sendID to that user; the client cannot impersonate.
+     * Send a 1:1 text message via the official OpenIM client path: WSS uplink
+     * reqIdentifier=1003 through the kgram gateway. The user IM token authenticates
+     * the WS session; sendID must be the logged-in user. Does not call
+     * {@code POST /v1/messages/send} or admin {@code /msg/send_msg}.
+     * The ACK is official {@code SendMsgResp} (serverMsgID / clientMsgID / sendTime)
+     * and does not include seq — seq arrives on push 2001.
      */
-    public static ApiResult<JSONObject> sendText(String imToken, String recvID, String senderNickname, String text, String clientMsgID) throws Exception {
+    public static ApiResult<JSONObject> sendText(String imToken, String sendID, String recvID, String senderNickname, String text, String clientMsgID) throws Exception {
         if (clientMsgID == null || clientMsgID.length() == 0) {
             clientMsgID = UUID.randomUUID().toString();
         }
-        JSONObject body = new JSONObject();
-        body.put("recvID", recvID);
-        body.put("senderNickname", senderNickname != null ? senderNickname : "");
-        body.put("text", text);
-        body.put("clientMsgID", clientMsgID);
-        Raw raw = post(KgramServerConfig.GATEWAY_API + "/v1/messages/send", body, imToken);
-        if (raw.data == null) {
-            raw.data = new JSONObject();
+        if (sendID == null || sendID.length() == 0) {
+            return new ApiResult<>(-1, "sendID required", "", null, null);
         }
+        // Ensure the long-lived WS is up for this user (token must not go in the URL).
+        OpenIMWebSocket ws = OpenIMWebSocket.getInstance();
+        String wsUser = ws.getUserID();
+        if (wsUser != null && wsUser.length() > 0 && !wsUser.equals(sendID)) {
+            ws.stop();
+        }
+        if (!ws.isConnected()) {
+            ws.start(sendID, imToken);
+            // Brief wait for connect; sendTextMessage still fails cleanly if not ready.
+            for (int i = 0; i < 50 && !ws.isConnected(); i++) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        OpenIMWebSocket.SendResult sr = ws.sendTextMessage(recvID, senderNickname, text, clientMsgID);
+        JSONObject data = sr.data != null ? sr.data : new JSONObject();
         try {
-            if (!raw.data.has("clientMsgID") || raw.data.optString("clientMsgID").length() == 0) {
-                raw.data.put("clientMsgID", clientMsgID);
+            if (!data.has("clientMsgID") || data.optString("clientMsgID").length() == 0) {
+                data.put("clientMsgID", clientMsgID);
             }
         } catch (Exception ignore) {
         }
-        return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, raw.data, raw.raw);
+        return new ApiResult<>(sr.errCode, sr.errMsg, "", data, data != null ? data.toString() : null);
     }
 
     /**
