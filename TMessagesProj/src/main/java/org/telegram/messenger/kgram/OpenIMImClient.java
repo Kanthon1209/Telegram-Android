@@ -573,6 +573,10 @@ public final class OpenIMImClient {
         }
         // Ensure the long-lived WS is up for this user (token must not go in the URL).
         OpenIMWebSocket ws = OpenIMWebSocket.getInstance();
+        String wsUser = ws.getUserID();
+        if (wsUser != null && wsUser.length() > 0 && !wsUser.equals(sendID)) {
+            ws.stop();
+        }
         if (!ws.isConnected()) {
             ws.start(sendID, imToken);
             // Brief wait for connect; sendTextMessage still fails cleanly if not ready.
