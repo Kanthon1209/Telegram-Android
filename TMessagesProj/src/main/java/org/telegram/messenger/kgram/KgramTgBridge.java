@@ -140,6 +140,10 @@ public final class KgramTgBridge {
         uc.saveConfig(true);
         MessagesController.getInstance(account).putUser(user, false);
         FileLog.d("kgram bridge activated userId=" + myId);
+        try {
+            FileLog.enforceLogsBudget(true);
+        } catch (Throwable ignore) {
+        }
         // Pull latest nickname/faceURL from OpenIM (non-blocking).
         refreshSelfProfileFromOpenIM(account);
         // Warm dialogs + contacts immediately after login.

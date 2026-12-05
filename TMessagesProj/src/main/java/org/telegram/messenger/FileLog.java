@@ -356,6 +356,8 @@ public class FileLog {
             e.printStackTrace();
         }
         initied = true;
+        // kgram: debug builds used to accumulate unbounded logs/hprof under files/logs.
+        enforceLogsBudget(true);
     }
 
     public static void ensureInitied() {
@@ -372,6 +374,7 @@ public class FileLog {
                 return "";
             }
             getInstance().networkFile = new File(dir, getInstance().fileDateFormat.format(System.currentTimeMillis()) + "_net.txt");
+            enforceLogsBudget(false);
             return getInstance().networkFile.getAbsolutePath();
         } catch (Throwable e) {
             e.printStackTrace();
@@ -412,6 +415,7 @@ public class FileLog {
                         getInstance().streamWriter.write(getInstance().dateFormat.format(System.currentTimeMillis()) + " E/tmessages: \tat " + stack[a] + "\n");
                     }
                     getInstance().streamWriter.flush();
+                    getInstance().maybeRotateActiveLogLocked();
                 } catch (Exception e) {
                     e.printStackTrace();
                 }
@@ -430,6 +434,7 @@ public class FileLog {
                 try {
                     getInstance().streamWriter.write(getInstance().dateFormat.format(System.currentTimeMillis()) + " E/tmessages: " + message + "\n");
                     getInstance().streamWriter.flush();
+                    getInstance().maybeRotateActiveLogLocked();
                 } catch (Exception e) {
                     e.printStackTrace();
                 }
@@ -482,6 +487,7 @@ public class FileLog {
                         }
                     }
                     getInstance().streamWriter.flush();
+                    getInstance().maybeRotateActiveLogLocked();
                 } catch (Exception e1) {
                     e1.printStackTrace();
                 }
@@ -500,7 +506,18 @@ public class FileLog {
         if (!force && System.currentTimeMillis() - dumpedHeap < 30_000) return;
         dumpedHeap = System.currentTimeMillis();
         try {
-            Debug.dumpHprofData(new File(AndroidUtilities.getLogsDir(), getInstance().dateFormat.format(System.currentTimeMillis()) + "_heap.hprof").getAbsolutePath());
+            File dir = AndroidUtilities.getLogsDir();
+            if (dir == null) {
+                return;
+            }
+            // kgram: one rotating heap dump instead of timestamped unbounded hprof files.
+            File target = new File(dir, "latest_heap.hprof");
+            if (target.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                target.delete();
+            }
+            Debug.dumpHprofData(target.getAbsolutePath());
+            enforceLogsBudget(true);
         } catch (Exception e2) {
             FileLog.e(e2);
         }
@@ -522,7 +539,9 @@ public class FileLog {
         }
 
         FileLog.e("ANR thread dump\n" + sb.toString());
-        getInstance().dumpMemory(false);
+        // kgram: do not write multi-hundred-MB hprof on every ANR; thread dump in the text log is enough.
+        // Explicit dumpMemory(true) remains available for rare manual diagnostics.
+        enforceLogsBudget(false);
     }
 
     public static void fatal(final Throwable e, boolean logToAppCenter) {
@@ -554,6 +573,7 @@ public class FileLog {
                         }
                     }
                     getInstance().streamWriter.flush();
+                    getInstance().maybeRotateActiveLogLocked();
                 } catch (Exception e1) {
                     e1.printStackTrace();
                 }
@@ -588,6 +608,7 @@ public class FileLog {
                 try {
                     getInstance().streamWriter.write(getInstance().dateFormat.format(System.currentTimeMillis()) + " D/tmessages: " + message + "\n");
                     getInstance().streamWriter.flush();
+                    getInstance().maybeRotateActiveLogLocked();
                 } catch (Exception e) {
                     e.printStackTrace();
                     if (AndroidUtilities.isENOSPC(e)) {
@@ -609,6 +630,7 @@ public class FileLog {
                 try {
                     getInstance().streamWriter.write(getInstance().dateFormat.format(System.currentTimeMillis()) + " W/tmessages: " + message + "\n");
                     getInstance().streamWriter.flush();
+                    getInstance().maybeRotateActiveLogLocked();
                 } catch (Exception e) {
                     e.printStackTrace();
                 }
@@ -635,8 +657,65 @@ public class FileLog {
                 if (getInstance().tonlibFile != null && file.getAbsolutePath().equals(getInstance().tonlibFile.getAbsolutePath())) {
                     continue;
                 }
+                if (getInstance().tlRequestsFile != null && file.getAbsolutePath().equals(getInstance().tlRequestsFile.getAbsolutePath())) {
+                    continue;
+                }
                 file.delete();
             }
+        }
+        // kgram: also drop message-cache temps and re-check budget on any leftover.
+        try {
+            org.telegram.messenger.kgram.KgramStorageGuard.enforce(true);
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** kgram: keep files/logs within a fixed budget; protect currently open writers. */
+    public static void enforceLogsBudget(boolean force) {
+        try {
+            java.util.Set<String> protect = org.telegram.messenger.kgram.KgramStorageGuard.protectOpenLogFiles(
+                    getInstance().currentFile,
+                    getInstance().networkFile,
+                    getInstance().tonlibFile,
+                    getInstance().tlRequestsFile);
+            org.telegram.messenger.kgram.KgramStorageGuard.enforce(force, protect);
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** kgram: if the active text log grew too large, start a fresh file and trim. */
+    private void maybeRotateActiveLogLocked() {
+        try {
+            if (currentFile == null || streamWriter == null) {
+                return;
+            }
+            if (currentFile.length() < org.telegram.messenger.kgram.KgramLogRetention.DEFAULT_ACTIVE_FILE_MAX_BYTES) {
+                return;
+            }
+            try {
+                streamWriter.flush();
+                streamWriter.close();
+            } catch (Exception ignore) {
+            }
+            streamWriter = null;
+            if (fileDateFormat == null) {
+                fileDateFormat = FastDateFormat.getInstance("dd_MM_yyyy_HH_mm_ss", Locale.US);
+            }
+            if (dateFormat == null) {
+                dateFormat = FastDateFormat.getInstance("dd_MM_yyyy_HH_mm_ss.SSS", Locale.US);
+            }
+            File dir = AndroidUtilities.getLogsDir();
+            if (dir == null) {
+                return;
+            }
+            currentFile = new File(dir, fileDateFormat.format(System.currentTimeMillis()) + ".txt");
+            currentFile.createNewFile();
+            streamWriter = new OutputStreamWriter(new FileOutputStream(currentFile));
+            streamWriter.write("-----rotated log " + dateFormat.format(System.currentTimeMillis()) + "-----\n");
+            streamWriter.flush();
+            enforceLogsBudget(true);
+        } catch (Exception e) {
+            e.printStackTrace();
         }
     }
 
