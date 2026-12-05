@@ -86,6 +86,12 @@ public final class KgramTgBridge {
             } catch (Throwable t) {
                 FileLog.e(t);
             }
+            // Official OpenIM clients gap-fill on reconnect; we only had UI refresh before (kgram#21).
+            try {
+                gapFillAfterReconnect();
+            } catch (Throwable t) {
+                FileLog.e(t);
+            }
         }
 
         @Override
@@ -739,8 +745,11 @@ public final class KgramTgBridge {
                     ArrayList<TLRPC.Message> built = new ArrayList<>();
                     HashSet<Long> seenSeq = new HashSet<>();
                     HashSet<String> seenClient = new HashSet<>();
-                    long maxSeq = 0;
+                    long heldMax = 0;
                     long minSeq = Long.MAX_VALUE;
+                    long windowBegin = 1;
+                    long serverTip = 0;
+                    Boolean serverIsEnd = null;
                     int peerHasRead = 0;
                     Integer appliedOut = peerHasReadApplied.get(dialogId);
                     if (appliedOut != null) {
@@ -754,7 +763,11 @@ public final class KgramTgBridge {
                         }
                     }
                     if (result.ok() && result.data != null) {
-                        ArrayList<OpenIMImClient.ChatMessage> sorted = new ArrayList<>(result.data);
+                        OpenIMImClient.HistoryPage page = result.data;
+                        windowBegin = page.begin > 0 ? page.begin : 1;
+                        serverTip = page.maxSeq;
+                        serverIsEnd = page.serverIsEnd;
+                        ArrayList<OpenIMImClient.ChatMessage> sorted = new ArrayList<>(page.messages);
                         sorted.sort((a, b) -> {
                             long sa = a.seq > 0 ? a.seq : a.sendTime;
                             long sb = b.seq > 0 ? b.seq : b.sendTime;
@@ -762,9 +775,8 @@ public final class KgramTgBridge {
                             if (c != 0) return c;
                             return Long.compare(a.sendTime, b.sendTime);
                         });
-                        int fallback = 1;
                         for (OpenIMImClient.ChatMessage m : sorted) {
-                            long seq = m.seq > 0 ? m.seq : fallback;
+                            long seq = m.seq;
                             if (seq > 0 && !seenSeq.add(seq)) {
                                 continue;
                             }
@@ -774,9 +786,10 @@ public final class KgramTgBridge {
                             if (m.serverMsgID != null && m.serverMsgID.length() > 0 && !seenClient.add("s:" + m.serverMsgID)) {
                                 continue;
                             }
-                            int id = (int) Math.min(Math.max(seq, 1), Integer.MAX_VALUE);
+                            // seq<=0 → negative local id (never synthetic 1,2,3…) — kgram#21 P5
+                            int id = KgramHistoryPolicy.messageIdForSeq(seq, localMsgId.getAndDecrement());
                             boolean out = me.equals(m.sendID);
-                            boolean outUnread = out && id > peerHasRead;
+                            boolean outUnread = out && id > 0 && id > peerHasRead;
                             TLRPC.TL_message msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
                             try {
                                 long from = parseUserId(m.sendID);
@@ -788,72 +801,62 @@ public final class KgramTgBridge {
                             }
                             built.add(msg);
                             noteMessageKeys(dialogId, seq, m.clientMsgID, m.serverMsgID);
-                            if (seq > maxSeq) maxSeq = seq;
+                            heldMax = KgramHistoryPolicy.advanceHeldMax(heldMax, seq);
                             if (seq > 0 && seq < minSeq) minSeq = seq;
-                            fallback++;
                         }
-                        // Merge into disk cache — never overwrite/truncate away other pages.
                         KgramMessageCache.mergeAndSave(org.telegram.messenger.ApplicationLoader.applicationContext,
-                                convID, result.data);
+                                convID, page.messages);
                     }
                     if (selfSeqRes != null && selfSeqRes.ok() && selfSeqRes.data != null) {
                         OpenIMImClient.SeqInfo si = selfSeqRes.data.get(convID);
-                        if (si != null && si.maxSeq > maxSeq) {
-                            maxSeq = si.maxSeq;
+                        if (si != null && si.maxSeq > serverTip) {
+                            serverTip = si.maxSeq;
                         }
                     }
                     for (int i = built.size() - 1; i >= 0; i--) {
                         res.messages.add(built.get(i));
                     }
+                    // knownMaxSeq = actually held max only (not unread server tip) — kgram#21 P3
+                    if (heldMax > 0) {
+                        Long prev = knownMaxSeq.get(dialogId);
+                        knownMaxSeq.put(dialogId, KgramHistoryPolicy.advanceHeldMax(prev != null ? prev : 0, heldMax));
+                    }
                     if (initial) {
                         int outboxMax = peerHasRead;
-                        int inboxMax = (int) Math.min(Math.max(maxSeq, 0), Integer.MAX_VALUE);
+                        long tipForRead = Math.max(heldMax, serverTip);
+                        int inboxMax = (int) Math.min(Math.max(tipForRead, 0), Integer.MAX_VALUE);
                         mc.dialogs_read_outbox_max.put(dialogId, outboxMax);
                         mc.dialogs_read_inbox_max.put(dialogId, inboxMax);
                         peerHasReadApplied.put(dialogId, outboxMax);
-                        if (maxSeq > 0) {
-                            knownMaxSeq.put(dialogId, Math.max(knownMaxSeq.get(dialogId) != null ? knownMaxSeq.get(dialogId) : 0, maxSeq));
-                        }
                         TLRPC.Dialog d = mc.dialogs_dict.get(dialogId);
                         if (d != null) {
                             d.read_outbox_max_id = outboxMax;
                             d.read_inbox_max_id = inboxMax;
                             d.unread_count = 0;
-                            if (maxSeq > 0) {
-                                d.top_message = (int) Math.min(maxSeq, Integer.MAX_VALUE);
+                            if (heldMax > 0) {
+                                d.top_message = (int) Math.min(heldMax, Integer.MAX_VALUE);
                             }
                         }
+                        // If server tip is ahead of what this page held, pull the gap once.
+                        if (serverTip > heldMax && heldMax >= 0) {
+                            gapFillDialog(account, me, peer, dialogId, token, heldMax, serverTip);
+                        }
                     }
-                    // isEnd only when we reached seq 1 / empty older page — keeps pagination alive.
-                    // Older history is OpenIM REST (pull_msg_by_seq / beforeSeq), NEVER a WS frame.
-                    boolean isEnd;
-                    if (!result.ok()) {
-                        isEnd = false; // allow scroll-up retry on transient API errors
-                    } else if (built.isEmpty()) {
-                        isEnd = true; // empty initial or empty older page → no older to fetch
-                    } else {
-                        isEnd = minSeq <= 1;
-                    }
-                    // ChatActivity seals endReached when messArr.size() < count. Pass a synthetic
-                    // count so short OpenIM pages (filtered contentType!=101) do not freeze pagination
-                    // while isEnd is still false; when isEnd, force size < count so UI seals cleanly.
-                    final int endCheckCount;
-                    if (!result.ok()) {
-                        endCheckCount = 0; // 0 < 0 is false → do not seal on error
-                    } else if (isEnd) {
-                        endCheckCount = built.size() + 1;
-                    } else {
-                        endCheckCount = built.size(); // equal → not end
-                    }
+                    long minForEnd = minSeq == Long.MAX_VALUE ? 0 : minSeq;
+                    boolean isEnd = KgramHistoryPolicy.computeIsEnd(
+                            result.ok(), windowBegin, minSeq == Long.MAX_VALUE ? Long.MAX_VALUE : minSeq,
+                            serverIsEnd, built.size());
+                    final int endCheckCount = KgramHistoryPolicy.endCheckCount(result.ok(), isEnd, built.size());
                     FileLog.d("kgram hist dialog=" + dialogId + " initial=" + initial
                             + " max_id=" + max_id + " beforeSeq=" + beforeSeq
-                            + " n=" + built.size() + " minSeq=" + (minSeq == Long.MAX_VALUE ? 0 : minSeq)
-                            + " maxSeq=" + maxSeq + " isEnd=" + isEnd
+                            + " n=" + built.size() + " minSeq=" + minForEnd
+                            + " heldMax=" + heldMax + " serverTip=" + serverTip
+                            + " begin=" + windowBegin + " isEnd=" + isEnd
                             + " endCheckCount=" + endCheckCount + " load_type=" + load_type);
                     mc.processLoadedMessages(res, res.messages.size(), dialogId, 0, endCheckCount, max_id, 0, false, classGuid,
                             0, last_message_id, 0, 0, load_type, isEnd, mode, 0, loadIndex, false, 0, true, false, null);
-                    if (initial && maxSeq > 0 && Boolean.TRUE.equals(watchedDialogs.get(dialogId))) {
-                        markConversationReadOpenIM(me, peer, maxSeq, token);
+                    if (initial && Math.max(heldMax, serverTip) > 0 && Boolean.TRUE.equals(watchedDialogs.get(dialogId))) {
+                        markConversationReadOpenIM(me, peer, Math.max(heldMax, serverTip), token);
                     }
                         }));
                     });
@@ -1039,7 +1042,11 @@ public final class KgramTgBridge {
         TLRPC.TL_message msg = new TLRPC.TL_message();
         msg.id = id == 0 ? 1 : id;
         msg.message = text != null ? text : "";
-        int date = sendTimeMs > 0 ? (int) (sendTimeMs / 1000L) : (int) (System.currentTimeMillis() / 1000L);
+        long norm = KgramHistoryPolicy.normalizeSendTimeMs(sendTimeMs, 0);
+        if (norm <= 0) {
+            norm = System.currentTimeMillis();
+        }
+        int date = (int) (norm / 1000L);
         msg.date = date;
         msg.dialog_id = peerId;
         // Outgoing: unread=true means peer has not read (single check). Incoming in open chat: read.
@@ -1054,6 +1061,100 @@ public final class KgramTgBridge {
         msg.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
         msg.attachPath = "";
         return msg;
+    }
+
+    /** After WS reconnect: pull seq gaps for watched / known dialogs (kgram#21 P3). */
+    private static void gapFillAfterReconnect() {
+        Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+        if (!enabled(ctx)) {
+            return;
+        }
+        final String me = KgramSession.userID(ctx);
+        final String token = KgramSession.imToken(ctx);
+        if (me == null || me.length() == 0 || token == null || token.length() == 0) {
+            return;
+        }
+        final int account = UserConfig.selectedAccount;
+        HashSet<Long> targets = new HashSet<>();
+        targets.addAll(watchedDialogs.keySet());
+        targets.addAll(knownMaxSeq.keySet());
+        if (targets.isEmpty()) {
+            return;
+        }
+        ArrayList<String> convIds = new ArrayList<>();
+        HashMap<String, Long> convToDialog = new HashMap<>();
+        for (Long did : targets) {
+            if (did == null || did <= 0) continue;
+            String peer = openImId(did);
+            String conv = OpenIMImClient.singleConversationID(me, peer);
+            convIds.add(conv);
+            convToDialog.put(conv, did);
+        }
+        if (convIds.isEmpty()) {
+            return;
+        }
+        OpenIMImClient.getHasReadAndMaxSeqAsync(me, convIds, token, seqRes -> {
+            if (seqRes == null || !seqRes.ok() || seqRes.data == null) {
+                return;
+            }
+            for (Map.Entry<String, OpenIMImClient.SeqInfo> e : seqRes.data.entrySet()) {
+                if (e.getValue() == null) continue;
+                Long did = convToDialog.get(e.getKey());
+                if (did == null) continue;
+                long serverTip = e.getValue().maxSeq;
+                Long held = knownMaxSeq.get(did);
+                long heldMax = held != null ? held : 0L;
+                if (serverTip <= heldMax) {
+                    continue;
+                }
+                String peer = openImId(did);
+                gapFillDialog(account, me, peer, did, token, heldMax, serverTip);
+            }
+        });
+    }
+
+    /** Pull heldMax+1..serverTip in pages and inject into UI. */
+    private static void gapFillDialog(int account, String me, String peer, long dialogId,
+                                      String token, long heldMax, long serverTip) {
+        List<long[]> ranges = KgramHistoryPolicy.gapRanges(heldMax, serverTip, 100);
+        if (ranges.isEmpty()) {
+            return;
+        }
+        FileLog.d("kgram gap-fill dialog=" + dialogId + " held=" + heldMax + " tip=" + serverTip
+                + " pages=" + ranges.size());
+        // Pull newest gap page first so the open chat updates quickly.
+        long[] first = ranges.get(0);
+        OpenIMImClient.pullHistoryRangeAsync(me, peer, token, first[0], first[1], pageRes -> {
+            if (pageRes == null || !pageRes.ok() || pageRes.data == null || pageRes.data.messages.isEmpty()) {
+                // Still try remaining older gap pages.
+                pullRemainingGapPages(account, me, peer, dialogId, token, ranges, 1);
+                return;
+            }
+            AndroidUtilities.runOnUIThread(() -> {
+                OpenIMImClient.ApiResult<List<OpenIMImClient.ChatMessage>> fake =
+                        new OpenIMImClient.ApiResult<>(0, "", "", pageRes.data.messages, pageRes.raw);
+                injectNewMessages(account, me, peer, dialogId, fake);
+            });
+            pullRemainingGapPages(account, me, peer, dialogId, token, ranges, 1);
+        });
+    }
+
+    private static void pullRemainingGapPages(int account, String me, String peer, long dialogId,
+                                              String token, List<long[]> ranges, int index) {
+        if (index >= ranges.size()) {
+            return;
+        }
+        long[] r = ranges.get(index);
+        OpenIMImClient.pullHistoryRangeAsync(me, peer, token, r[0], r[1], pageRes -> {
+            if (pageRes != null && pageRes.ok() && pageRes.data != null && !pageRes.data.messages.isEmpty()) {
+                AndroidUtilities.runOnUIThread(() -> {
+                    OpenIMImClient.ApiResult<List<OpenIMImClient.ChatMessage>> fake =
+                            new OpenIMImClient.ApiResult<>(0, "", "", pageRes.data.messages, pageRes.raw);
+                    injectNewMessages(account, me, peer, dialogId, fake);
+                });
+            }
+            pullRemainingGapPages(account, me, peer, dialogId, token, ranges, index + 1);
+        });
     }
 
     /** Mark our own conversation cursor as read on OpenIM (fires receipt to peer). */
