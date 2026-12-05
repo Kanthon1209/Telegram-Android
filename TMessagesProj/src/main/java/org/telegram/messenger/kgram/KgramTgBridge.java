@@ -896,7 +896,7 @@ public final class KgramTgBridge {
 
         final String token = KgramSession.imToken(ctx);
         OpenIMImClient.requestFriendAsync(peer, token, ignored -> {
-            OpenIMImClient.sendTextAsync(token, peer, nick, textMsg, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
+            OpenIMImClient.sendTextAsync(token, me, peer, nick, textMsg, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
                     MessagesController mc = MessagesController.getInstance(account);
                     if (!result.ok()) {
                         // Keep the same bubble; flip to error in-place (no delete+re-add pop).

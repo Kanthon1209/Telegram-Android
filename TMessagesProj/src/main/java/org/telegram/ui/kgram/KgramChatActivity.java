@@ -263,7 +263,7 @@ public class KgramChatActivity extends FragmentActivity {
         if (actionBar != null) {
             actionBar.setSubtitle("sending…");
         }
-        OpenIMImClient.sendTextAsync(KgramSession.imToken(this), peerId, myNick, text, result -> AndroidUtilities.runOnUIThread(() -> {
+        OpenIMImClient.sendTextAsync(KgramSession.imToken(this), myId, peerId, myNick, text, result -> AndroidUtilities.runOnUIThread(() -> {
             if (!result.ok()) {
                 if (actionBar != null) {
                     actionBar.setSubtitle("send failed");
