@@ -169,7 +169,38 @@ public final class KgramMessageCache {
         }
     }
 
+    /** Delete leftover *.tmp writers and return how many were removed. */
+    public static int cleanupTemps(Context ctx) {
+        if (ctx == null) {
+            return 0;
+        }
+        int deleted = 0;
+        try {
+            File d = new File(ctx.getApplicationContext().getFilesDir(), "kgram_msg_cache");
+            if (!d.isDirectory()) {
+                return 0;
+            }
+            File[] files = d.listFiles();
+            if (files == null) {
+                return 0;
+            }
+            for (File f : files) {
+                if (f == null || !f.isFile()) continue;
+                String name = f.getName();
+                if (name != null && name.endsWith(".tmp")) {
+                    if (f.delete()) {
+                        deleted++;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            FileLog.e(t);
+        }
+        return deleted;
+    }
+
     private static String nullToEmpty(String s) {
+
         return s == null ? "" : s;
     }
 }

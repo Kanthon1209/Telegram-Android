@@ -25,14 +25,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * OpenIM Server REST helpers for demo: conversations, friends, history, send (admin).
+ * OpenIM / kgram-gateway REST helpers: conversations, friends, history, send.
+ * Privileged OpenIM admin APIs are never called from the client.
  */
 public final class OpenIMImClient {
     private OpenIMImClient() {}
 
+    private static final int ERR_ALREADY_FRIENDS = 1304;
     private static final ExecutorService EXEC = Executors.newFixedThreadPool(4);
-    private static volatile String cachedAdminToken;
-    private static volatile long cachedAdminAt;
 
     public interface Callback<T> {
         void onDone(ApiResult<T> result);
@@ -100,6 +100,23 @@ public final class OpenIMImClient {
         public long seq;
     }
 
+    /** One pull_msg_by_seq window plus metadata for pagination / gap-fill (kgram#21). */
+    public static final class HistoryPage {
+        public final List<ChatMessage> messages = new ArrayList<>();
+        /** Server conversation maxSeq at pull time. */
+        public long maxSeq;
+        /** Inclusive begin seq of the last attempted window. */
+        public long begin;
+        /** Inclusive end seq of the last attempted window. */
+        public long end;
+        /** PullMsgs.isEnd when the server sent it; null if absent. */
+        public Boolean serverIsEnd;
+        /** Max seq among kept text rows (0 if none). */
+        public long heldMaxSeq;
+        /** Min seq among kept text rows (0 if none). */
+        public long heldMinSeq;
+    }
+
     public static final class UserInfo {
         public String userID;
         public String nickname;
@@ -140,7 +157,7 @@ public final class OpenIMImClient {
         });
     }
 
-    public static void searchHistoryAsync(String sendID, String recvID, String imToken, Callback<List<ChatMessage>> cb) {
+    public static void searchHistoryAsync(String sendID, String recvID, String imToken, Callback<HistoryPage> cb) {
         searchHistoryAsync(sendID, recvID, imToken, 0, 100, cb);
     }
 
@@ -149,7 +166,7 @@ public final class OpenIMImClient {
      * @param limit max messages to pull (clamped 1..200).
      */
     public static void searchHistoryAsync(String sendID, String recvID, String imToken, long beforeSeq, int limit,
-                                          Callback<List<ChatMessage>> cb) {
+                                          Callback<HistoryPage> cb) {
         EXEC.execute(() -> {
             try {
                 cb.onDone(searchHistory(sendID, recvID, imToken, beforeSeq, limit));
@@ -159,24 +176,37 @@ public final class OpenIMImClient {
         });
     }
 
-    public static void sendTextAsync(String sendID, String recvID, String senderNickname, String text, String clientMsgID, Callback<JSONObject> cb) {
+    /** Pull an explicit inclusive seq range (gap-fill). */
+    public static void pullHistoryRangeAsync(String sendID, String recvID, String imToken,
+                                             long begin, long end, Callback<HistoryPage> cb) {
         EXEC.execute(() -> {
             try {
-                cb.onDone(sendText(sendID, recvID, senderNickname, text, clientMsgID));
+                cb.onDone(pullHistoryRange(sendID, recvID, imToken, begin, end));
             } catch (Exception e) {
                 cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
             }
         });
     }
 
-    public static void sendTextAsync(String sendID, String recvID, String senderNickname, String text, Callback<JSONObject> cb) {
-        sendTextAsync(sendID, recvID, senderNickname, text, null, cb);
-    }
-
-    public static void ensureFriendAsync(String ownerUserID, String friendUserID, Callback<Boolean> cb) {
+    public static void sendTextAsync(String imToken, String sendID, String recvID, String senderNickname, String text, String clientMsgID, Callback<JSONObject> cb) {
         EXEC.execute(() -> {
             try {
-                cb.onDone(ensureFriend(ownerUserID, friendUserID));
+                cb.onDone(sendText(imToken, sendID, recvID, senderNickname, text, clientMsgID));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
+            }
+        });
+    }
+
+    public static void sendTextAsync(String imToken, String sendID, String recvID, String senderNickname, String text, Callback<JSONObject> cb) {
+        sendTextAsync(imToken, sendID, recvID, senderNickname, text, null, cb);
+    }
+
+    /** Official friend request as the token subject. Does not force-add the peer. */
+    public static void requestFriendAsync(String toUserID, String imToken, Callback<Boolean> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(requestFriend(toUserID, imToken));
             } catch (Exception e) {
                 cb.onDone(new ApiResult<>(-1, e.getMessage(), "", false, null));
             }
@@ -187,16 +217,6 @@ public final class OpenIMImClient {
         EXEC.execute(() -> {
             try {
                 cb.onDone(getUsersInfo(userIDs, imToken));
-            } catch (Exception e) {
-                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
-            }
-        });
-    }
-
-    public static void getAllUsersAsync(Callback<List<UserInfo>> cb) {
-        EXEC.execute(() -> {
-            try {
-                cb.onDone(getAllUsers());
             } catch (Exception e) {
                 cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
             }
@@ -230,20 +250,7 @@ public final class OpenIMImClient {
                                              Callback<Long> cb) {
         EXEC.execute(() -> {
             try {
-                List<String> ids = new ArrayList<>();
-                ids.add(conversationID);
-                ApiResult<Map<String, SeqInfo>> res = getHasReadAndMaxSeq(peerUserID, ids, imToken);
-                // User token may be rejected when ownerUserID != token subject — retry as admin.
-                if (res == null || !res.ok() || res.data == null || !res.data.containsKey(conversationID)) {
-                    try {
-                        String admin = getAdminToken();
-                        ApiResult<Map<String, SeqInfo>> adminRes = getHasReadAndMaxSeq(peerUserID, ids, admin);
-                        if (adminRes != null && adminRes.ok()) {
-                            res = adminRes;
-                        }
-                    } catch (Exception ignore) {
-                    }
-                }
+                ApiResult<Map<String, SeqInfo>> res = getPeerHasReadViaGateway(peerUserID, conversationID, imToken);
                 long has = 0;
                 if (res != null && res.ok() && res.data != null && res.data.containsKey(conversationID)) {
                     has = res.data.get(conversationID).hasReadSeq;
@@ -457,7 +464,7 @@ public final class OpenIMImClient {
         return new ApiResult<>(0, "", "", list, raw.raw);
     }
 
-    public static ApiResult<List<ChatMessage>> searchHistory(String sendID, String recvID, String imToken) throws Exception {
+    public static ApiResult<HistoryPage> searchHistory(String sendID, String recvID, String imToken) throws Exception {
         return searchHistory(sendID, recvID, imToken, 0, 100);
     }
 
@@ -465,12 +472,13 @@ public final class OpenIMImClient {
      * Pull conversation history by seq.
      * beforeSeq==0 → latest window ending at server maxSeq.
      * beforeSeq>0 → older page with end = beforeSeq-1 (exclusive upper bound of current UI oldest).
+     * Skips up to {@link KgramHistoryPolicy#MAX_EMPTY_SKIP_PAGES} all-non-text windows when paging older
+     * so filtered receipts/placeholders do not look like end-of-history.
      */
-    public static ApiResult<List<ChatMessage>> searchHistory(String sendID, String recvID, String imToken,
-                                                            long beforeSeq, int limit) throws Exception {
-        // Bidirectional history via conversation pull (search_msg is one-direction only).
+    public static ApiResult<HistoryPage> searchHistory(String sendID, String recvID, String imToken,
+                                                       long beforeSeq, int limit) throws Exception {
         String convID = singleConversationID(sendID, recvID);
-        int lim = Math.max(1, Math.min(limit <= 0 ? 100 : limit, 200));
+        int lim = Math.max(1, Math.min(limit <= 0 ? 100 : limit, KgramHistoryPolicy.MAX_PULL_NUM));
         JSONArray conversationIDs = new JSONArray();
         conversationIDs.put(convID);
         JSONObject seqBody = new JSONObject();
@@ -490,8 +498,10 @@ public final class OpenIMImClient {
                 }
             }
         }
+        HistoryPage empty = new HistoryPage();
+        empty.maxSeq = maxSeq;
         if (maxSeq <= 0) {
-            return new ApiResult<>(0, "", "", new ArrayList<ChatMessage>(), seqRaw.raw);
+            return new ApiResult<>(0, "", "", empty, seqRaw.raw);
         }
         long end;
         if (beforeSeq > 0) {
@@ -500,14 +510,71 @@ public final class OpenIMImClient {
             end = maxSeq;
         }
         if (end < 1) {
-            return new ApiResult<>(0, "", "", new ArrayList<ChatMessage>(), seqRaw.raw);
+            empty.begin = 1;
+            empty.end = 0;
+            empty.serverIsEnd = true;
+            return new ApiResult<>(0, "", "", empty, seqRaw.raw);
         }
-        long begin = Math.max(1, end - lim + 1);
+
+        HistoryPage lastPage = empty;
+        String lastRaw = seqRaw.raw;
+        for (int skip = 0; skip <= KgramHistoryPolicy.MAX_EMPTY_SKIP_PAGES; skip++) {
+            long begin = Math.max(1, end - lim + 1);
+            ApiResult<HistoryPage> one = pullHistoryRange(sendID, recvID, imToken, begin, end, maxSeq);
+            lastRaw = one.raw;
+            if (one.errCode != 0) {
+                return one;
+            }
+            lastPage = one.data != null ? one.data : empty;
+            lastPage.maxSeq = Math.max(lastPage.maxSeq, maxSeq);
+            if (!lastPage.messages.isEmpty()) {
+                return new ApiResult<>(0, "", "", lastPage, lastRaw);
+            }
+            // Empty text page: step older if possible.
+            if (begin <= 1) {
+                lastPage.serverIsEnd = true;
+                lastPage.begin = begin;
+                lastPage.end = end;
+                return new ApiResult<>(0, "", "", lastPage, lastRaw);
+            }
+            if (lastPage.serverIsEnd != null && lastPage.serverIsEnd) {
+                return new ApiResult<>(0, "", "", lastPage, lastRaw);
+            }
+            end = begin - 1;
+            if (end < 1) {
+                lastPage.begin = 1;
+                lastPage.end = 0;
+                lastPage.serverIsEnd = true;
+                return new ApiResult<>(0, "", "", lastPage, lastRaw);
+            }
+        }
+        return new ApiResult<>(0, "", "", lastPage, lastRaw);
+    }
+
+    public static ApiResult<HistoryPage> pullHistoryRange(String sendID, String recvID, String imToken,
+                                                          long begin, long end) throws Exception {
+        return pullHistoryRange(sendID, recvID, imToken, begin, end, 0L);
+    }
+
+    private static ApiResult<HistoryPage> pullHistoryRange(String sendID, String recvID, String imToken,
+                                                           long begin, long end, long knownMaxSeq) throws Exception {
+        HistoryPage page = new HistoryPage();
+        page.begin = begin;
+        page.end = end;
+        page.maxSeq = knownMaxSeq;
+        if (end < begin || end < 1) {
+            page.serverIsEnd = begin <= 1;
+            return new ApiResult<>(0, "", "", page, null);
+        }
+        String convID = singleConversationID(sendID, recvID);
+        long b = Math.max(1, begin);
+        long e = end;
+        int num = (int) Math.min(KgramHistoryPolicy.MAX_PULL_NUM, Math.max(1, e - b + 1));
         JSONObject range = new JSONObject();
         range.put("conversationID", convID);
-        range.put("begin", begin);
-        range.put("end", end);
-        range.put("num", (int) Math.min(lim, end - begin + 1));
+        range.put("begin", b);
+        range.put("end", e);
+        range.put("num", num);
         JSONArray ranges = new JSONArray();
         ranges.put(range);
         JSONObject pullBody = new JSONObject();
@@ -517,12 +584,20 @@ public final class OpenIMImClient {
         if (raw.errCode != 0) {
             return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, null, raw.raw);
         }
-        List<ChatMessage> list = new ArrayList<>();
+        page.begin = b;
+        page.end = e;
+        long heldMax = 0;
+        long heldMin = Long.MAX_VALUE;
         if (raw.data != null) {
             JSONObject msgsMap = raw.data.optJSONObject("msgs");
             if (msgsMap != null) {
                 JSONObject bucket = msgsMap.optJSONObject(convID);
                 if (bucket != null) {
+                    if (bucket.has("isEnd")) {
+                        page.serverIsEnd = bucket.optBoolean("isEnd");
+                    } else if (bucket.has("IsEnd")) {
+                        page.serverIsEnd = bucket.optBoolean("IsEnd");
+                    }
                     JSONArray arr = bucket.optJSONArray("Msgs");
                     if (arr == null) {
                         arr = bucket.optJSONArray("msgs");
@@ -532,7 +607,7 @@ public final class OpenIMImClient {
                             JSONObject o = arr.getJSONObject(i);
                             int contentType = o.optInt("contentType");
                             if (contentType != 101) {
-                                continue; // text only for demo
+                                continue; // text only for v0 chat UI
                             }
                             ChatMessage m = new ChatMessage();
                             m.clientMsgID = o.optString("clientMsgID");
@@ -540,17 +615,29 @@ public final class OpenIMImClient {
                             m.sendID = o.optString("sendID");
                             m.recvID = o.optString("recvID");
                             m.senderNickname = o.optString("senderNickname");
-                            m.sendTime = o.optLong("sendTime");
+                            long rawSend = o.optLong("sendTime");
+                            long rawCreate = o.optLong("createTime");
+                            m.sendTime = KgramHistoryPolicy.normalizeSendTimeMs(rawSend, rawCreate);
+                            if (m.sendTime <= 0) {
+                                m.sendTime = System.currentTimeMillis();
+                            }
                             m.contentType = contentType;
                             m.seq = o.optLong("seq");
                             m.text = extractPullContent(o.opt("content"));
-                            list.add(m);
+                            page.messages.add(m);
+                            if (m.seq > heldMax) heldMax = m.seq;
+                            if (m.seq > 0 && m.seq < heldMin) heldMin = m.seq;
                         }
                     }
                 }
             }
         }
-        return new ApiResult<>(0, "", "", list, raw.raw);
+        page.heldMaxSeq = heldMax;
+        page.heldMinSeq = heldMin == Long.MAX_VALUE ? 0 : heldMin;
+        if (page.serverIsEnd == null && b <= 1 && page.messages.isEmpty()) {
+            page.serverIsEnd = true;
+        }
+        return new ApiResult<>(0, "", "", page, raw.raw);
     }
 
     private static String extractPullContent(Object content) {
@@ -574,54 +661,95 @@ public final class OpenIMImClient {
         }
     }
 
-    public static ApiResult<JSONObject> sendText(String sendID, String recvID, String senderNickname, String text) throws Exception {
-        return sendText(sendID, recvID, senderNickname, text, null);
+    public static ApiResult<JSONObject> sendText(String imToken, String sendID, String recvID, String senderNickname, String text) throws Exception {
+        return sendText(imToken, sendID, recvID, senderNickname, text, null);
     }
 
-    public static ApiResult<JSONObject> sendText(String sendID, String recvID, String senderNickname, String text, String clientMsgID) throws Exception {
-        String admin = getAdminToken();
+    /**
+     * Send a 1:1 text message via the official OpenIM client path: WSS uplink
+     * reqIdentifier=1003 through the kgram gateway. The user IM token authenticates
+     * the WS session; sendID must be the logged-in user. Does not call
+     * {@code POST /v1/messages/send} or admin {@code /msg/send_msg}.
+     * The ACK is official {@code SendMsgResp} (serverMsgID / clientMsgID / sendTime)
+     * and does not include seq — seq arrives on push 2001.
+     */
+    public static ApiResult<JSONObject> sendText(String imToken, String sendID, String recvID, String senderNickname, String text, String clientMsgID) throws Exception {
         if (clientMsgID == null || clientMsgID.length() == 0) {
             clientMsgID = UUID.randomUUID().toString();
         }
-        JSONObject content = new JSONObject();
-        content.put("content", text);
-        JSONObject body = new JSONObject();
-        body.put("sendID", sendID);
-        body.put("recvID", recvID);
-        body.put("groupID", "");
-        body.put("senderNickname", senderNickname != null ? senderNickname : sendID);
-        body.put("senderFaceURL", "");
-        body.put("senderPlatformID", KgramServerConfig.PLATFORM_ANDROID);
-        body.put("content", content);
-        body.put("contentType", 101);
-        body.put("sessionType", 1);
-        body.put("isOnlineOnly", false);
-        body.put("notOfflinePush", false);
-        body.put("clientMsgID", clientMsgID);
-        Raw raw = post(KgramServerConfig.IM_API + "/msg/send_msg", body, admin);
-        // Ensure caller can always read back the clientMsgID we sent.
-        if (raw.data == null) {
-            raw.data = new JSONObject();
+        if (sendID == null || sendID.length() == 0) {
+            return new ApiResult<>(-1, "sendID required", "", null, null);
         }
+        // Ensure the long-lived WS is up for this user (token must not go in the URL).
+        OpenIMWebSocket ws = OpenIMWebSocket.getInstance();
+        String wsUser = ws.getUserID();
+        if (wsUser != null && wsUser.length() > 0 && !wsUser.equals(sendID)) {
+            ws.stop();
+        }
+        if (!ws.isConnected()) {
+            ws.start(sendID, imToken);
+            // Brief wait for connect; sendTextMessage still fails cleanly if not ready.
+            for (int i = 0; i < 50 && !ws.isConnected(); i++) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        OpenIMWebSocket.SendResult sr = ws.sendTextMessage(recvID, senderNickname, text, clientMsgID);
+        JSONObject data = sr.data != null ? sr.data : new JSONObject();
         try {
-            if (!raw.data.has("clientMsgID") || raw.data.optString("clientMsgID").length() == 0) {
-                raw.data.put("clientMsgID", clientMsgID);
+            if (!data.has("clientMsgID") || data.optString("clientMsgID").length() == 0) {
+                data.put("clientMsgID", clientMsgID);
             }
         } catch (Exception ignore) {
         }
-        return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, raw.data, raw.raw);
+        return new ApiResult<>(sr.errCode, sr.errMsg, "", data, data != null ? data.toString() : null);
     }
 
-    public static ApiResult<Boolean> ensureFriend(String ownerUserID, String friendUserID) throws Exception {
-        String admin = getAdminToken();
-        JSONArray ids = new JSONArray();
-        ids.put(friendUserID);
+    /**
+     * Official friend request as the logged-in user (user token). Already-friends is success.
+     * Does not import the current user onto the peer's friend list.
+     */
+    public static ApiResult<Boolean> requestFriend(String toUserID, String imToken) throws Exception {
         JSONObject body = new JSONObject();
-        body.put("ownerUserID", ownerUserID);
-        body.put("friendUserIDs", ids);
-        Raw raw = post(KgramServerConfig.IM_API + "/friend/import_friend", body, admin);
-        // already friends may still return 0
-        return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, raw.errCode == 0, raw.raw);
+        body.put("toUserID", toUserID);
+        Raw raw = post(KgramServerConfig.GATEWAY_API + "/v1/friends/request", body, imToken);
+        boolean ok = raw.errCode == 0 || raw.errCode == ERR_ALREADY_FRIENDS;
+        return new ApiResult<>(ok ? 0 : raw.errCode, raw.errMsg, raw.errDlt, ok, raw.raw);
+    }
+
+    private static ApiResult<Map<String, SeqInfo>> getPeerHasReadViaGateway(String peerUserID, String conversationID, String imToken) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("peerUserID", peerUserID);
+        body.put("conversationID", conversationID);
+        Raw raw = post(KgramServerConfig.GATEWAY_API + "/v1/conversations/peer-read", body, imToken);
+        if (raw.errCode != 0) {
+            return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, null, raw.raw);
+        }
+        Map<String, SeqInfo> map = new HashMap<>();
+        if (raw.data != null) {
+            JSONObject seqs = raw.data.optJSONObject("seqs");
+            if (seqs != null) {
+                JSONArray names = seqs.names();
+                if (names != null) {
+                    for (int i = 0; i < names.length(); i++) {
+                        String cid = names.getString(i);
+                        JSONObject info = seqs.optJSONObject(cid);
+                        if (info == null) continue;
+                        SeqInfo s = new SeqInfo();
+                        s.conversationID = cid;
+                        s.maxSeq = info.optLong("maxSeq");
+                        s.hasReadSeq = info.optLong("hasReadSeq");
+                        s.maxSeqTime = info.optLong("maxSeqTime");
+                        map.put(cid, s);
+                    }
+                }
+            }
+        }
+        return new ApiResult<>(0, "", "", map, raw.raw);
     }
 
     public static ApiResult<List<UserInfo>> getUsersInfo(List<String> userIDs, String imToken) throws Exception {
@@ -646,37 +774,6 @@ public final class OpenIMImClient {
                     u.nickname = o.optString("nickname");
                     u.faceURL = o.optString("faceURL");
                     list.add(u);
-                }
-            }
-        }
-        return new ApiResult<>(0, "", "", list, raw.raw);
-    }
-
-    /** Demo: list registered IM users via admin so contacts are not empty. */
-    public static ApiResult<List<UserInfo>> getAllUsers() throws Exception {
-        String admin = getAdminToken();
-        JSONObject pagination = new JSONObject();
-        pagination.put("pageNumber", 1);
-        pagination.put("showNumber", 200);
-        JSONObject body = new JSONObject();
-        body.put("pagination", pagination);
-        Raw raw = post(KgramServerConfig.IM_API + "/user/get_users", body, admin);
-        if (raw.errCode != 0) {
-            return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, null, raw.raw);
-        }
-        List<UserInfo> list = new ArrayList<>();
-        if (raw.data != null) {
-            JSONArray users = raw.data.optJSONArray("users");
-            if (users != null) {
-                for (int i = 0; i < users.length(); i++) {
-                    JSONObject o = users.getJSONObject(i);
-                    UserInfo u = new UserInfo();
-                    u.userID = o.optString("userID");
-                    u.nickname = o.optString("nickname");
-                    u.faceURL = o.optString("faceURL");
-                    if (u.userID != null && u.userID.length() > 0) {
-                        list.add(u);
-                    }
                 }
             }
         }
@@ -1002,23 +1099,6 @@ public final class OpenIMImClient {
         }
         fis.close();
         return buf;
-    }
-
-    private static synchronized String getAdminToken() throws Exception {
-        long now = System.currentTimeMillis();
-        if (cachedAdminToken != null && now - cachedAdminAt < 50 * 60 * 1000L) {
-            return cachedAdminToken;
-        }
-        JSONObject body = new JSONObject();
-        body.put("secret", KgramServerConfig.OPENIM_SECRET);
-        body.put("userID", KgramServerConfig.OPENIM_ADMIN_USER);
-        Raw raw = post(KgramServerConfig.IM_API + "/auth/get_admin_token", body, null);
-        if (raw.errCode != 0 || raw.data == null) {
-            throw new IllegalStateException("admin token failed: " + raw.errCode + " " + raw.errMsg);
-        }
-        cachedAdminToken = raw.data.optString("token");
-        cachedAdminAt = now;
-        return cachedAdminToken;
     }
 
     private static String extractText(JSONObject msg) {
