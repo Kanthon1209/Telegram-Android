@@ -353,7 +353,7 @@ public final class OpenIMProtoLite {
         try {
             contentJson = new JSONObject().put("content", text).toString();
         } catch (Exception e) {
-            contentJson = "{"content":""}";
+            contentJson = "{\"content\":\"\"}";
         }
         Writer w = new Writer(256);
         w.writeString(1, sendID);
