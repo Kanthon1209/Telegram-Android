@@ -415,6 +415,7 @@ public class FileLog {
                         getInstance().streamWriter.write(getInstance().dateFormat.format(System.currentTimeMillis()) + " E/tmessages: \tat " + stack[a] + "\n");
                     }
                     getInstance().streamWriter.flush();
+                    getInstance().maybeRotateActiveLogLocked();
                 } catch (Exception e) {
                     e.printStackTrace();
                 }
@@ -433,6 +434,7 @@ public class FileLog {
                 try {
                     getInstance().streamWriter.write(getInstance().dateFormat.format(System.currentTimeMillis()) + " E/tmessages: " + message + "\n");
                     getInstance().streamWriter.flush();
+                    getInstance().maybeRotateActiveLogLocked();
                 } catch (Exception e) {
                     e.printStackTrace();
                 }
@@ -485,6 +487,7 @@ public class FileLog {
                         }
                     }
                     getInstance().streamWriter.flush();
+                    getInstance().maybeRotateActiveLogLocked();
                 } catch (Exception e1) {
                     e1.printStackTrace();
                 }
@@ -570,6 +573,7 @@ public class FileLog {
                         }
                     }
                     getInstance().streamWriter.flush();
+                    getInstance().maybeRotateActiveLogLocked();
                 } catch (Exception e1) {
                     e1.printStackTrace();
                 }
@@ -626,6 +630,7 @@ public class FileLog {
                 try {
                     getInstance().streamWriter.write(getInstance().dateFormat.format(System.currentTimeMillis()) + " W/tmessages: " + message + "\n");
                     getInstance().streamWriter.flush();
+                    getInstance().maybeRotateActiveLogLocked();
                 } catch (Exception e) {
                     e.printStackTrace();
                 }
