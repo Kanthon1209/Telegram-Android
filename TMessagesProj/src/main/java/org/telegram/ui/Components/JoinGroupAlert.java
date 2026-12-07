@@ -53,6 +53,15 @@ public class JoinGroupAlert extends BottomSheet {
     private int themedNavigationBarColor;
 
     @Override
+    public void show() {
+        if (kgramBlocked) {
+            org.telegram.messenger.kgram.KgramUnavailable.show(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.GROUP);
+            return;
+        }
+        super.show();
+    }
+
+    @Override
     public void onThemeColorsChanged() {
         super.onThemeColorsChanged();
         try {
@@ -82,15 +91,22 @@ public class JoinGroupAlert extends BottomSheet {
         this(context, obj, group, parentFragment, resourcesProvider, ORIGINATION_OTHER);
     }
 
+    private final boolean kgramBlocked;
+
     public JoinGroupAlert(final Context context, TLObject obj, String group, BaseFragment parentFragment, Theme.ResourcesProvider resourcesProvider, int origination) {
         super(context, false, resourcesProvider);
+        kgramBlocked = org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.GROUP);
+        fragment = parentFragment;
+        hash = group;
+        if (kgramBlocked) {
+            return;
+        }
         setApplyBottomPadding(false);
         setApplyTopPadding(false);
         fixNavigationBarKey(Theme.key_windowBackgroundWhite);
         themedNavigationBarColor = navBarColor;
 
         final long dialogId;
-        fragment = parentFragment;
         if (obj instanceof TLRPC.ChatInvite) {
             chatInvite = (TLRPC.ChatInvite) obj;
             dialogId = chatInvite.chat != null ? -chatInvite.chat.id : 0;
@@ -100,7 +116,6 @@ public class JoinGroupAlert extends BottomSheet {
         } else {
             dialogId = 0;
         }
-        hash = group;
 
         LinearLayout linearLayout = new LinearLayout(context);
         linearLayout.setOrientation(LinearLayout.VERTICAL);
