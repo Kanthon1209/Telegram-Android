@@ -553,6 +553,10 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
                             }
                             presentFragment(new InviteContactsActivity());
                         } else if (row == 1) {
+                            if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL)) {
+                                org.telegram.messenger.kgram.KgramUnavailable.show(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL);
+                                return;
+                            }
                             presentFragment(new CallLogActivity());
                         }
                     } else if (inviteViaLink != 0) {
@@ -565,6 +569,10 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
                         }
                     } else {
                         if (row == 0) {
+                            if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.GROUP)) {
+                                org.telegram.messenger.kgram.KgramUnavailable.show(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.GROUP);
+                                return;
+                            }
                             if (MessagesController.getInstance(currentAccount).isFrozen()) {
                                 AccountFrozenAlert.show(currentAccount);
                                 return;
@@ -572,6 +580,10 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
                             Bundle args = new Bundle();
                             presentFragment(new GroupCreateActivity(args), false);
                         } else if (row == 1) {
+                            if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CHANNEL)) {
+                                org.telegram.messenger.kgram.KgramUnavailable.show(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CHANNEL);
+                                return;
+                            }
                             if (MessagesController.getInstance(currentAccount).isFrozen()) {
                                 AccountFrozenAlert.show(currentAccount);
                                 return;
