@@ -27,6 +27,7 @@ import android.content.Context;
 import android.util.Log;
 import android.content.BroadcastReceiver;
 import android.content.Intent;
+import org.telegram.ui.kgram.KgramLoginActivity;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
@@ -584,7 +585,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         LiteMode.addOnPowerSaverAppliedListener(onPowerSaverCallback = this::onPowerSaver);
         if (actionBarLayout.getFragmentStack().isEmpty() && (layersActionBarLayout == null || layersActionBarLayout.getFragmentStack().isEmpty())) {
             if (!UserConfig.getInstance(currentAccount).isClientActivated()) {
-                actionBarLayout.addFragmentToStack(getClientNotActivatedFragment());
+                if (!startKgramAccountPasswordLoginAndFinish()) {
+                    actionBarLayout.addFragmentToStack(getClientNotActivatedFragment());
+                }
             } else {
                 MainTabsActivity mainTabsActivity = new MainTabsActivity();
                 actionBarLayout.addFragmentToStack(mainTabsActivity);
@@ -1131,8 +1134,23 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         onUserLeaveHintListeners.remove(callback);
     }
 
+    /**
+     * kgram unauthenticated entry: open the standalone account-password
+     * activity and leave LaunchActivity. Do not put an official LoginActivity
+     * (with uninitialized slide views) on the fragment stack.
+     */
+    private boolean startKgramAccountPasswordLoginAndFinish() {
+        if (!org.telegram.messenger.kgram.KgramAuthPolicy.app().shouldStartStandaloneKgramLogin()) {
+            return false;
+        }
+        startActivity(new Intent(this, KgramLoginActivity.class));
+        finish();
+        return true;
+    }
+
     private BaseFragment getClientNotActivatedFragment() {
-        // kgram: skip IntroActivity welcome pages — go straight to phone login.
+        // Official Telegram fallback only. OpenIM uses
+        // startKgramAccountPasswordLoginAndFinish() and must not land here.
         if (org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH) {
             return new LoginActivity();
         }
@@ -1312,7 +1330,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             if (org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH) {
                 org.telegram.messenger.kgram.KgramSession.clear(ApplicationLoader.applicationContext);
                 org.telegram.messenger.kgram.KgramTgBridge.clearActivation();
-                presentFragment(new LoginActivity());
+                if (!startKgramAccountPasswordLoginAndFinish()) {
+                    presentFragment(new LoginActivity());
+                }
             } else {
                 presentFragment(new IntroActivity().setOnLogout());
             }
@@ -3383,7 +3403,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             if (AndroidUtilities.isTablet()) {
                 if (!UserConfig.getInstance(currentAccount).isClientActivated()) {
                     if (layersActionBarLayout.getFragmentStack().isEmpty()) {
-                        layersActionBarLayout.addFragmentToStack(getClientNotActivatedFragment(), INavigationLayout.FORCE_NOT_ATTACH_VIEW);
+                        if (!startKgramAccountPasswordLoginAndFinish()) {
+                            layersActionBarLayout.addFragmentToStack(getClientNotActivatedFragment(), INavigationLayout.FORCE_NOT_ATTACH_VIEW);
+                        }
                     }
                 } else {
                     if (actionBarLayout.getFragmentStack().isEmpty()) {
@@ -3398,7 +3420,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             } else {
                 if (actionBarLayout.getFragmentStack().isEmpty()) {
                     if (!UserConfig.getInstance(currentAccount).isClientActivated()) {
-                        actionBarLayout.addFragmentToStack(getClientNotActivatedFragment(), INavigationLayout.FORCE_NOT_ATTACH_VIEW);
+                        if (!startKgramAccountPasswordLoginAndFinish()) {
+                            actionBarLayout.addFragmentToStack(getClientNotActivatedFragment(), INavigationLayout.FORCE_NOT_ATTACH_VIEW);
+                        }
                     } else {
                         MainTabsActivity mainTabsActivity = new MainTabsActivity();
                         DialogsActivity dialogsActivity = mainTabsActivity.prepareDialogsActivity(null);
