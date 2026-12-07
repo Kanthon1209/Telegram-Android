@@ -435,11 +435,13 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         o.add(R.drawable.msg_contact_add, getString(R.string.NewContact), () -> {
             new NewContactBottomSheet(this, getContext()).show();
         });
-        o.add(R.drawable.msg_calls, getString(R.string.VoipChatRecentCalls), () -> {
-            Bundle args = new Bundle();
-            args.putBoolean("needFinishFragment", false);
-            presentFragment(new CallLogActivity(args));
-        });
+        if (!org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL)) {
+            o.add(R.drawable.msg_calls, getString(R.string.VoipChatRecentCalls), () -> {
+                Bundle args = new Bundle();
+                args.putBoolean("needFinishFragment", false);
+                presentFragment(new CallLogActivity(args));
+            });
+        }
         o.setBlur(true);
         o.translate(0, -dp(4));
         o.setGravity(Gravity.LEFT);
@@ -451,6 +453,10 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
     }
 
     public boolean openCallsSelector(View anchor) {
+        if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL)) {
+            org.telegram.messenger.kgram.KgramUnavailable.show(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL);
+            return false;
+        }
         if (getContext() == null || getParentActivity() == null) return false;
         final ItemOptions o = ItemOptions.makeOptions(this, anchor);
         o.add(R.drawable.menu_call_create, getString(R.string.GroupCallCreate2), () -> CallLogActivity.openCreateCall(this));
@@ -832,7 +838,8 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             args.putBoolean("hasMainTabs", true);
             return new ContactsActivity(args);
         } else if (position == POSITION_CALLS_OR_SETTINGS) {
-            if (getUserConfig().showCallsTab) {
+            if (getUserConfig().showCallsTab
+                    && !org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL)) {
                 Bundle args = new Bundle();
                 args.putBoolean("needFinishFragment", false);
                 args.putBoolean("hasMainTabs", true);
@@ -1109,6 +1116,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
     }
 
     private void checkUi_callTabVisible(boolean callTabsVisible, boolean animated) {
+        if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL)) {
+            callTabsVisible = false;
+        }
         if (tabsView != null) {
             tabsView.setViewVisible(tabs[INDEX_SETTINGS], !callTabsVisible, animated);
             tabsView.setViewVisible(tabs[INDEX_CALLS], callTabsVisible, animated);

@@ -4438,10 +4438,68 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         });
     }
 
+    /**
+     * Unimplemented OpenIM sends stop here. Plain 1:1 text is not in this
+     * result and continues into {@code KgramTgBridge.sendTextOpenIM}.
+     */
+    private static org.telegram.messenger.kgram.KgramFeaturePolicy.Feature kgramBlockedFeature(SendMessageParams params) {
+        boolean voice = false;
+        boolean video = params.videoEditedInfo != null;
+        boolean round = false;
+        boolean sticker = false;
+        if (params.document != null && params.document.attributes != null) {
+            for (int i = 0; i < params.document.attributes.size(); i++) {
+                TLRPC.DocumentAttribute attr = params.document.attributes.get(i);
+                if (attr instanceof TLRPC.TL_documentAttributeAudio
+                        && ((TLRPC.TL_documentAttributeAudio) attr).voice) {
+                    voice = true;
+                } else if (attr instanceof TLRPC.TL_documentAttributeVideo) {
+                    TLRPC.TL_documentAttributeVideo v = (TLRPC.TL_documentAttributeVideo) attr;
+                    if (v.round_message) {
+                        round = true;
+                    } else {
+                        video = true;
+                    }
+                } else if (attr instanceof TLRPC.TL_documentAttributeSticker
+                        || attr instanceof TLRPC.TL_documentAttributeCustomEmoji) {
+                    sticker = true;
+                }
+            }
+        }
+        boolean encrypted = false;
+        try {
+            encrypted = DialogObject.isEncryptedDialog(params.peer);
+        } catch (Throwable ignore) {
+        }
+        return org.telegram.messenger.kgram.KgramFeaturePolicy.blockedSend(
+                true,
+                params.peer,
+                encrypted,
+                params.message != null && params.message.length() > 0,
+                params.photo != null,
+                params.document != null,
+                video,
+                voice,
+                round,
+                sticker,
+                params.location != null,
+                params.poll != null || params.todo != null,
+                params.game != null,
+                params.path != null && params.path.length() > 0,
+                params.sendingStory != null,
+                params.invoice != null,
+                params.richMessage != null);
+    }
+
     public void sendMessage(SendMessageParams sendMessageParams) {
-        // kgram: route plain text to OpenIM for activated OpenIM sessions
-        if (org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH
-                && org.telegram.messenger.kgram.KgramTgBridge.sendTextOpenIM(currentAccount, sendMessageParams)) {
+        // kgram: plain 1:1 text goes to OpenIM. Anything else must not reach MTProto.
+        if (org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH && sendMessageParams != null) {
+            org.telegram.messenger.kgram.KgramFeaturePolicy.Feature blocked = kgramBlockedFeature(sendMessageParams);
+            if (blocked != null) {
+                org.telegram.messenger.kgram.KgramUnavailable.show(blocked);
+                return;
+            }
+            org.telegram.messenger.kgram.KgramTgBridge.sendTextOpenIM(currentAccount, sendMessageParams);
             return;
         }
         final SendMessageChatArguments sendMessageChatArguments = sendMessageParams.sendMessageChatArguments != null ?
