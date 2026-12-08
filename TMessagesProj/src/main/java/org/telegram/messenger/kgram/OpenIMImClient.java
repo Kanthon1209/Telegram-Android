@@ -100,6 +100,19 @@ public final class OpenIMImClient {
         public long seq;
     }
 
+    /** pull_msg_by_seq window + pagination metadata (skip non-text holes). */
+    public static final class HistoryPage {
+        public final List<ChatMessage> messages = new ArrayList<>();
+        public long maxSeq;
+        /** Inclusive begin of the oldest window touched in this request. */
+        public long begin;
+        /** Inclusive end of the newest window touched in this request. */
+        public long end;
+        public Boolean serverIsEnd;
+        public long heldMaxSeq;
+        public long heldMinSeq;
+    }
+
     public static final class UserInfo {
         public String userID;
         public String nickname;
@@ -140,19 +153,30 @@ public final class OpenIMImClient {
         });
     }
 
-    public static void searchHistoryAsync(String sendID, String recvID, String imToken, Callback<List<ChatMessage>> cb) {
+    public static void searchHistoryAsync(String sendID, String recvID, String imToken, Callback<HistoryPage> cb) {
         searchHistoryAsync(sendID, recvID, imToken, 0, 100, cb);
     }
 
     /**
      * @param beforeSeq exclusive upper bound (OpenIM seq). 0 = latest window ending at maxSeq.
-     * @param limit max messages to pull (clamped 1..200).
+     * @param limit max text messages to gather (may span multiple seq windows).
      */
     public static void searchHistoryAsync(String sendID, String recvID, String imToken, long beforeSeq, int limit,
-                                          Callback<List<ChatMessage>> cb) {
+                                          Callback<HistoryPage> cb) {
         EXEC.execute(() -> {
             try {
                 cb.onDone(searchHistory(sendID, recvID, imToken, beforeSeq, limit));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
+            }
+        });
+    }
+
+    public static void pullHistoryRangeAsync(String sendID, String recvID, String imToken,
+                                             long begin, long end, Callback<HistoryPage> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(pullHistoryRange(sendID, recvID, imToken, begin, end));
             } catch (Exception e) {
                 cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
             }
@@ -435,20 +459,23 @@ public final class OpenIMImClient {
         return new ApiResult<>(0, "", "", list, raw.raw);
     }
 
-    public static ApiResult<List<ChatMessage>> searchHistory(String sendID, String recvID, String imToken) throws Exception {
+    public static ApiResult<HistoryPage> searchHistory(String sendID, String recvID, String imToken) throws Exception {
         return searchHistory(sendID, recvID, imToken, 0, 100);
     }
 
     /**
      * Pull conversation history by seq.
      * beforeSeq==0 → latest window ending at server maxSeq.
-     * beforeSeq>0 → older page with end = beforeSeq-1 (exclusive upper bound of current UI oldest).
+     * beforeSeq>0 → older page with end = beforeSeq-1.
+     * <p>
+     * Within one request, walks older seq windows and aggregates text rows until {@code lim}
+     * messages are gathered or seq&lt;=1 is reached. Filtered empty/short windows must not
+     * look like end-of-history to the UI.
      */
-    public static ApiResult<List<ChatMessage>> searchHistory(String sendID, String recvID, String imToken,
-                                                            long beforeSeq, int limit) throws Exception {
-        // Bidirectional history via conversation pull (search_msg is one-direction only).
+    public static ApiResult<HistoryPage> searchHistory(String sendID, String recvID, String imToken,
+                                                       long beforeSeq, int limit) throws Exception {
         String convID = singleConversationID(sendID, recvID);
-        int lim = Math.max(1, Math.min(limit <= 0 ? 100 : limit, 200));
+        int lim = Math.max(1, Math.min(limit <= 0 ? 100 : limit, KgramHistoryPolicy.MAX_PULL_NUM));
         JSONArray conversationIDs = new JSONArray();
         conversationIDs.put(convID);
         JSONObject seqBody = new JSONObject();
@@ -468,24 +495,145 @@ public final class OpenIMImClient {
                 }
             }
         }
+        HistoryPage out = new HistoryPage();
+        out.maxSeq = maxSeq;
         if (maxSeq <= 0) {
-            return new ApiResult<>(0, "", "", new ArrayList<ChatMessage>(), seqRaw.raw);
+            out.begin = 1;
+            out.end = 0;
+            out.serverIsEnd = true;
+            return new ApiResult<>(0, "", "", out, seqRaw.raw);
         }
-        long end;
+        long endSeq;
         if (beforeSeq > 0) {
-            end = Math.min(maxSeq, beforeSeq - 1);
+            endSeq = Math.min(maxSeq, beforeSeq - 1);
         } else {
-            end = maxSeq;
+            endSeq = maxSeq;
         }
-        if (end < 1) {
-            return new ApiResult<>(0, "", "", new ArrayList<ChatMessage>(), seqRaw.raw);
+        if (endSeq < 1) {
+            out.begin = 1;
+            out.end = 0;
+            out.serverIsEnd = true;
+            return new ApiResult<>(0, "", "", out, seqRaw.raw);
         }
-        long begin = Math.max(1, end - lim + 1);
+
+        out.end = endSeq;
+        String lastRaw = seqRaw.raw;
+        HashMap<Long, Boolean> seenSeq = new HashMap<>();
+        final int maxWindows = Math.max(KgramHistoryPolicy.MAX_EMPTY_SKIP_PAGES * 4, 32);
+        for (int win = 0; win < maxWindows && out.messages.size() < lim && endSeq >= 1; win++) {
+            long begin = Math.max(1, endSeq - lim + 1);
+            ApiResult<HistoryPage> one = pullHistoryRange(sendID, recvID, imToken, begin, endSeq, maxSeq);
+            if (one.raw != null) {
+                lastRaw = one.raw;
+            }
+            if (one.errCode != 0) {
+                return one;
+            }
+            HistoryPage page = one.data != null ? one.data : new HistoryPage();
+            out.begin = begin;
+            out.maxSeq = Math.max(out.maxSeq, Math.max(page.maxSeq, maxSeq));
+            if (page.serverIsEnd != null) {
+                out.serverIsEnd = page.serverIsEnd;
+            }
+            for (ChatMessage m : page.messages) {
+                if (m.seq > 0 && seenSeq.put(m.seq, Boolean.TRUE) != null) {
+                    continue;
+                }
+                out.messages.add(m);
+                if (m.seq > out.heldMaxSeq) {
+                    out.heldMaxSeq = m.seq;
+                }
+                if (m.seq > 0 && (out.heldMinSeq == 0 || m.seq < out.heldMinSeq)) {
+                    out.heldMinSeq = m.seq;
+                }
+                if (out.messages.size() >= lim) {
+                    break;
+                }
+            }
+            if (begin <= 1) {
+                out.serverIsEnd = true;
+                break;
+            }
+            endSeq = begin - 1;
+            if (endSeq < 1) {
+                out.begin = 1;
+                out.serverIsEnd = true;
+                break;
+            }
+        }
+        // If still empty after the gather loop but not at seq 1, keep draining older
+        // all-non-text windows so UI max_id does not get stuck on the same beforeSeq.
+        int drain = 0;
+        while (out.messages.isEmpty() && out.begin > 1 && drain < 200) {
+            long endSeq2 = out.begin - 1;
+            if (endSeq2 < 1) {
+                out.begin = 1;
+                out.serverIsEnd = true;
+                break;
+            }
+            long begin2 = Math.max(1, endSeq2 - lim + 1);
+            ApiResult<HistoryPage> one = pullHistoryRange(sendID, recvID, imToken, begin2, endSeq2, maxSeq);
+            if (one.raw != null) {
+                lastRaw = one.raw;
+            }
+            if (one.errCode != 0) {
+                return one;
+            }
+            HistoryPage page = one.data != null ? one.data : new HistoryPage();
+            out.begin = begin2;
+            out.maxSeq = Math.max(out.maxSeq, Math.max(page.maxSeq, maxSeq));
+            if (page.serverIsEnd != null) {
+                out.serverIsEnd = page.serverIsEnd;
+            }
+            out.messages.addAll(page.messages);
+            if (!page.messages.isEmpty()) {
+                long heldMax = 0;
+                long heldMin = 0;
+                for (ChatMessage m : page.messages) {
+                    if (m.seq > heldMax) heldMax = m.seq;
+                    if (m.seq > 0 && (heldMin == 0 || m.seq < heldMin)) heldMin = m.seq;
+                }
+                out.heldMaxSeq = heldMax;
+                out.heldMinSeq = heldMin;
+                break;
+            }
+            if (begin2 <= 1) {
+                out.begin = 1;
+                out.serverIsEnd = true;
+                break;
+            }
+            drain++;
+        }
+        if (out.begin <= 1) {
+            out.serverIsEnd = true;
+        }
+        return new ApiResult<>(0, "", "", out, lastRaw);
+    }
+
+    public static ApiResult<HistoryPage> pullHistoryRange(String sendID, String recvID, String imToken,
+                                                          long begin, long end) throws Exception {
+        return pullHistoryRange(sendID, recvID, imToken, begin, end, 0L);
+    }
+
+    private static ApiResult<HistoryPage> pullHistoryRange(String sendID, String recvID, String imToken,
+                                                           long begin, long end, long knownMaxSeq) throws Exception {
+        HistoryPage page = new HistoryPage();
+        page.begin = begin;
+        page.end = end;
+        page.maxSeq = knownMaxSeq;
+        if (end < begin || end < 1) {
+            page.serverIsEnd = begin <= 1;
+            return new ApiResult<>(0, "", "", page, null);
+        }
+        String convID = singleConversationID(sendID, recvID);
+        long b = Math.max(1, begin);
+        long e = end;
+        int num = (int) Math.min(KgramHistoryPolicy.MAX_PULL_NUM, Math.max(1, e - b + 1));
         JSONObject range = new JSONObject();
         range.put("conversationID", convID);
-        range.put("begin", begin);
-        range.put("end", end);
-        range.put("num", (int) Math.min(lim, end - begin + 1));
+        range.put("begin", b);
+        range.put("end", e);
+        range.put("num", num);
         JSONArray ranges = new JSONArray();
         ranges.put(range);
         JSONObject pullBody = new JSONObject();
@@ -495,12 +643,20 @@ public final class OpenIMImClient {
         if (raw.errCode != 0) {
             return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, null, raw.raw);
         }
-        List<ChatMessage> list = new ArrayList<>();
+        page.begin = b;
+        page.end = e;
+        long heldMax = 0;
+        long heldMin = Long.MAX_VALUE;
         if (raw.data != null) {
             JSONObject msgsMap = raw.data.optJSONObject("msgs");
             if (msgsMap != null) {
                 JSONObject bucket = msgsMap.optJSONObject(convID);
                 if (bucket != null) {
+                    if (bucket.has("isEnd")) {
+                        page.serverIsEnd = bucket.optBoolean("isEnd");
+                    } else if (bucket.has("IsEnd")) {
+                        page.serverIsEnd = bucket.optBoolean("IsEnd");
+                    }
                     JSONArray arr = bucket.optJSONArray("Msgs");
                     if (arr == null) {
                         arr = bucket.optJSONArray("msgs");
@@ -510,7 +666,7 @@ public final class OpenIMImClient {
                             JSONObject o = arr.getJSONObject(i);
                             int contentType = o.optInt("contentType");
                             if (contentType != 101) {
-                                continue; // text only for demo
+                                continue; // text-only UI; searchHistory walks older windows across holes
                             }
                             ChatMessage m = new ChatMessage();
                             m.clientMsgID = o.optString("clientMsgID");
@@ -518,17 +674,29 @@ public final class OpenIMImClient {
                             m.sendID = o.optString("sendID");
                             m.recvID = o.optString("recvID");
                             m.senderNickname = o.optString("senderNickname");
-                            m.sendTime = o.optLong("sendTime");
+                            long rawSend = o.optLong("sendTime");
+                            long rawCreate = o.optLong("createTime");
+                            m.sendTime = KgramHistoryPolicy.normalizeSendTimeMs(rawSend, rawCreate);
+                            if (m.sendTime <= 0) {
+                                m.sendTime = System.currentTimeMillis();
+                            }
                             m.contentType = contentType;
                             m.seq = o.optLong("seq");
                             m.text = extractPullContent(o.opt("content"));
-                            list.add(m);
+                            page.messages.add(m);
+                            if (m.seq > heldMax) heldMax = m.seq;
+                            if (m.seq > 0 && m.seq < heldMin) heldMin = m.seq;
                         }
                     }
                 }
             }
         }
-        return new ApiResult<>(0, "", "", list, raw.raw);
+        page.heldMaxSeq = heldMax;
+        page.heldMinSeq = heldMin == Long.MAX_VALUE ? 0 : heldMin;
+        if (page.serverIsEnd == null && b <= 1 && page.messages.isEmpty()) {
+            page.serverIsEnd = true;
+        }
+        return new ApiResult<>(0, "", "", page, raw.raw);
     }
 
     private static String extractPullContent(Object content) {
