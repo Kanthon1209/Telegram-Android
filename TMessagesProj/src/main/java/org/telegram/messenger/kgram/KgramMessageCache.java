@@ -89,35 +89,31 @@ public final class KgramMessageCache {
         }
     }
 
-    /** Merge incoming messages into existing cache (by seq/clientMsgID) and persist. */
+    /**
+     * Merge incoming messages into existing cache by shared identity
+     * (clientMsgID / serverMsgID / seq) and persist. A seq=0 send-ACK row and
+     * a later WS row with the same clientMsgID collapse to one record.
+     */
     public static void mergeAndSave(Context ctx, String conversationID, List<OpenIMImClient.ChatMessage> incoming) {
         if (ctx == null || conversationID == null || incoming == null || incoming.isEmpty()) {
             return;
         }
         List<OpenIMImClient.ChatMessage> existing = load(ctx, conversationID);
-        ArrayList<OpenIMImClient.ChatMessage> all = new ArrayList<>();
+        ArrayList<KgramReadDedupPolicy.IdentityMsg> all = new ArrayList<>();
         if (existing != null) {
-            all.addAll(existing);
-        }
-        all.addAll(incoming);
-        // Dedupe preferring higher seq / later entries.
-        java.util.LinkedHashMap<String, OpenIMImClient.ChatMessage> map = new java.util.LinkedHashMap<>();
-        all.sort(Comparator.comparingLong(m -> m.seq > 0 ? m.seq : m.sendTime));
-        for (OpenIMImClient.ChatMessage m : all) {
-            if (m == null) continue;
-            String key;
-            if (m.seq > 0) {
-                key = "q:" + m.seq;
-            } else if (m.clientMsgID != null && m.clientMsgID.length() > 0) {
-                key = "c:" + m.clientMsgID;
-            } else if (m.serverMsgID != null && m.serverMsgID.length() > 0) {
-                key = "s:" + m.serverMsgID;
-            } else {
-                key = "t:" + m.sendTime + ":" + nullToEmpty(m.text);
+            for (OpenIMImClient.ChatMessage m : existing) {
+                all.add(toIdentity(m));
             }
-            map.put(key, m);
         }
-        save(ctx, conversationID, new ArrayList<>(map.values()));
+        for (OpenIMImClient.ChatMessage m : incoming) {
+            all.add(toIdentity(m));
+        }
+        List<KgramReadDedupPolicy.IdentityMsg> merged = KgramReadDedupPolicy.mergeByIdentity(all);
+        ArrayList<OpenIMImClient.ChatMessage> out = new ArrayList<>(merged.size());
+        for (KgramReadDedupPolicy.IdentityMsg id : merged) {
+            out.add(fromIdentity(id));
+        }
+        save(ctx, conversationID, out);
     }
 
     public static List<OpenIMImClient.ChatMessage> load(Context ctx, String conversationID) {
@@ -151,11 +147,11 @@ public final class KgramMessageCache {
                 JSONObject o = arr.optJSONObject(i);
                 if (o == null) continue;
                 OpenIMImClient.ChatMessage m = new OpenIMImClient.ChatMessage();
-                m.clientMsgID = o.optString("clientMsgID", null);
-                m.serverMsgID = o.optString("serverMsgID", null);
-                m.sendID = o.optString("sendID", null);
-                m.recvID = o.optString("recvID", null);
-                m.senderNickname = o.optString("senderNickname", null);
+                m.clientMsgID = emptyToNull(o.optString("clientMsgID", null));
+                m.serverMsgID = emptyToNull(o.optString("serverMsgID", null));
+                m.sendID = emptyToNull(o.optString("sendID", null));
+                m.recvID = emptyToNull(o.optString("recvID", null));
+                m.senderNickname = emptyToNull(o.optString("senderNickname", null));
                 m.text = o.optString("text", "");
                 m.sendTime = o.optLong("sendTime", 0);
                 m.contentType = o.optInt("contentType", OpenIMProtoLite.CONTENT_TEXT);
@@ -169,7 +165,45 @@ public final class KgramMessageCache {
         }
     }
 
+    private static KgramReadDedupPolicy.IdentityMsg toIdentity(OpenIMImClient.ChatMessage m) {
+        if (m == null) {
+            return null;
+        }
+        KgramReadDedupPolicy.IdentityMsg id = new KgramReadDedupPolicy.IdentityMsg();
+        id.clientMsgID = m.clientMsgID;
+        id.serverMsgID = m.serverMsgID;
+        id.seq = m.seq;
+        id.sendTime = m.sendTime;
+        id.text = m.text;
+        id.sendID = m.sendID;
+        id.recvID = m.recvID;
+        id.senderNickname = m.senderNickname;
+        id.contentType = m.contentType;
+        return id;
+    }
+
+    private static OpenIMImClient.ChatMessage fromIdentity(KgramReadDedupPolicy.IdentityMsg id) {
+        OpenIMImClient.ChatMessage m = new OpenIMImClient.ChatMessage();
+        if (id == null) {
+            return m;
+        }
+        m.clientMsgID = id.clientMsgID;
+        m.serverMsgID = id.serverMsgID;
+        m.seq = id.seq;
+        m.sendTime = id.sendTime;
+        m.text = id.text != null ? id.text : "";
+        m.sendID = id.sendID;
+        m.recvID = id.recvID;
+        m.senderNickname = id.senderNickname;
+        m.contentType = id.contentType != 0 ? id.contentType : OpenIMProtoLite.CONTENT_TEXT;
+        return m;
+    }
+
     private static String nullToEmpty(String s) {
         return s == null ? "" : s;
+    }
+
+    private static String emptyToNull(String s) {
+        return (s == null || s.length() == 0) ? null : s;
     }
 }
