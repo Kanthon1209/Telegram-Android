@@ -30,7 +30,7 @@ java -cp "$OUT:$JSON_JAR" KgramAuthPolicyTest "$ROOT"
 java -cp "$OUT:$JSON_JAR" KgramTokenPolicyTest
 java -cp "$OUT:$JSON_JAR" KgramSendPolicyTest "$ROOT"
 java -cp "$OUT:$JSON_JAR" KgramGroupPolicyTest
-java -cp "$OUT:$JSON_JAR" KgramLiveKitPolicyTest
+java -cp "$OUT:$JSON_JAR" KgramLiveKitPolicyTest "$ROOT"
 java -cp "$OUT:$JSON_JAR" KgramMediaPolicyTest
 java -cp "$OUT:$JSON_JAR" KgramFaceUrlPolicyTest
 java -cp "$OUT:$JSON_JAR" KgramFeaturePolicyTest "$ROOT"
