@@ -1,6 +1,7 @@
 package org.telegram.messenger.kgram;
 
 import android.content.Context;
+import android.widget.Toast;
 import android.util.Log;
 import android.text.TextUtils;
 
@@ -888,15 +889,52 @@ public final class KgramTgBridge {
         NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.didReceiveNewMessages, dialogId, arr, false, 0);
 
         final String token = KgramSession.imToken(ctx);
-        OpenIMImClient.requestFriendAsync(peer, token, ignored -> {
+        // friendVerify: confirm mutual friendship before send. requestFriend is only a
+        // side-effect for non-friends and must not be treated as send authorization.
+        OpenIMImClient.isFriendAsync(me, peer, token, friendRes -> {
+            boolean mutual = friendRes != null && friendRes.ok() && friendRes.data != null
+                    && KgramSendPolicy.mayAttemptTextSend(friendRes.data.mutual());
+            if (!mutual) {
+                final int failCode = (friendRes != null && !friendRes.ok() && friendRes.errCode != 0)
+                        ? friendRes.errCode
+                        : KgramSendPolicy.ERR_NOT_PEERS_FRIEND;
+                final String failMsg = friendRes != null ? friendRes.errMsg : "NotPeersFriend";
+                final String failDlt = friendRes != null ? friendRes.errDlt : "";
+                // Optional convenience request — never unblocks send by itself.
+                OpenIMImClient.requestFriendAsync(peer, token, reqRes -> AndroidUtilities.runOnUIThread(() -> {
+                    clearPendingMaps(localId, clientMsgID);
+                    boolean requested = reqRes != null && reqRes.ok();
+                    String userMsg = failCode == KgramSendPolicy.ERR_NOT_PEERS_FRIEND
+                            ? KgramSendPolicy.notFriendUserMessage(requested)
+                            : ("Cannot send (" + failCode + ")");
+                    FileLog.e("kgram send blocked peer=" + peer
+                            + " err=" + failCode + "/" + failMsg + "/" + failDlt
+                            + " mutual=false requestOk=" + requested
+                            + " " + userMsg);
+                    local.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+                    NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.messageSendError, localId);
+                    try {
+                        Toast.makeText(ctx, userMsg, Toast.LENGTH_LONG).show();
+                    } catch (Throwable ignore) {
+                    }
+                }));
+                return;
+            }
             OpenIMImClient.sendTextAsync(token, peer, nick, textMsg, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
                     MessagesController mc = MessagesController.getInstance(account);
                     if (!result.ok()) {
                         // Keep the same bubble; flip to error in-place (no delete+re-add pop).
                         clearPendingMaps(localId, clientMsgID);
-                        FileLog.e("kgram send fail " + result.errCode + " " + result.errMsg + " " + result.errDlt);
+                        FileLog.e("kgram send fail " + result.errCode + " " + result.errMsg + " " + result.errDlt
+                                + " " + KgramSendPolicy.describeSendFailure(result.errCode));
                         local.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
                         NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.messageSendError, localId);
+                        if (result.errCode == KgramSendPolicy.ERR_NOT_PEERS_FRIEND) {
+                            try {
+                                Toast.makeText(ctx, KgramSendPolicy.notFriendUserMessage(false), Toast.LENGTH_LONG).show();
+                            } catch (Throwable ignore) {
+                            }
+                        }
                         return;
                     }
 

@@ -31,7 +31,8 @@ import java.util.concurrent.Executors;
 public final class OpenIMImClient {
     private OpenIMImClient() {}
 
-    private static final int ERR_ALREADY_FRIENDS = 1304;
+    private static final int ERR_ALREADY_FRIENDS = KgramSendPolicy.ERR_ALREADY_FRIENDS;
+    private static final int ERR_NOT_PEERS_FRIEND = KgramSendPolicy.ERR_NOT_PEERS_FRIEND;
     private static final ExecutorService EXEC = Executors.newFixedThreadPool(4);
 
     public interface Callback<T> {
@@ -79,6 +80,16 @@ public final class OpenIMImClient {
         public long maxSeq;
         public long hasReadSeq;
         public long maxSeqTime;
+    }
+
+    /** Result of OpenIM /friend/is_friend. */
+    public static final class FriendCheck {
+        public boolean inUser1Friends;
+        public boolean inUser2Friends;
+
+        public boolean mutual() {
+            return KgramSendPolicy.isMutualFriendship(inUser1Friends, inUser2Friends);
+        }
     }
 
     public static final class Friend {
@@ -204,6 +215,17 @@ public final class OpenIMImClient {
                 cb.onDone(requestFriend(toUserID, imToken));
             } catch (Exception e) {
                 cb.onDone(new ApiResult<>(-1, e.getMessage(), "", false, null));
+            }
+        });
+    }
+
+    /** Official mutual-friend check via /friend/is_friend (user token). */
+    public static void isFriendAsync(String userID1, String userID2, String imToken, Callback<FriendCheck> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(isFriend(userID1, userID2, imToken));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
             }
         });
     }
@@ -760,6 +782,29 @@ public final class OpenIMImClient {
         Raw raw = post(KgramServerConfig.GATEWAY_API + "/v1/friends/request", body, imToken);
         boolean ok = raw.errCode == 0 || raw.errCode == ERR_ALREADY_FRIENDS;
         return new ApiResult<>(ok ? 0 : raw.errCode, raw.errMsg, raw.errDlt, ok, raw.raw);
+    }
+
+    /**
+     * Check whether userID1 and userID2 are on each other's friend lists.
+     * Does not create a relationship and does not call import_friend.
+     */
+    public static ApiResult<FriendCheck> isFriend(String userID1, String userID2, String imToken) throws Exception {
+        if (userID1 == null || userID1.length() == 0 || userID2 == null || userID2.length() == 0) {
+            return new ApiResult<>(1001, "userID1 and userID2 required", "", null, null);
+        }
+        JSONObject body = new JSONObject();
+        body.put("userID1", userID1);
+        body.put("userID2", userID2);
+        Raw raw = post(KgramServerConfig.IM_API + "/friend/is_friend", body, imToken);
+        if (raw.errCode != 0) {
+            return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, null, raw.raw);
+        }
+        FriendCheck check = new FriendCheck();
+        if (raw.data != null) {
+            check.inUser1Friends = raw.data.optBoolean("inUser1Friends", false);
+            check.inUser2Friends = raw.data.optBoolean("inUser2Friends", false);
+        }
+        return new ApiResult<>(0, "", "", check, raw.raw);
     }
 
     private static ApiResult<Map<String, SeqInfo>> getPeerHasReadViaGateway(String peerUserID, String conversationID, String imToken) throws Exception {
