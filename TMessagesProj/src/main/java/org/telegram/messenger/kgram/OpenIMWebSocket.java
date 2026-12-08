@@ -257,18 +257,26 @@ public final class OpenIMWebSocket {
     public SendResult sendPictureMessage(String recvID, String senderNickname, String pictureContentJson,
                                          String clientMsgID) {
         return sendPictureMessage(recvID, null, OpenIMProtoLite.SESSION_SINGLE, senderNickname,
-                pictureContentJson, clientMsgID, DEFAULT_SEND_TIMEOUT_MS);
+                pictureContentJson, clientMsgID, DEFAULT_SEND_TIMEOUT_MS, OpenIMProtoLite.CONTENT_PICTURE);
     }
 
     public SendResult sendGroupPictureMessage(String groupID, String senderNickname, String pictureContentJson,
                                               String clientMsgID) {
         return sendPictureMessage("", groupID, OpenIMProtoLite.SESSION_GROUP, senderNickname,
-                pictureContentJson, clientMsgID, DEFAULT_SEND_TIMEOUT_MS);
+                pictureContentJson, clientMsgID, DEFAULT_SEND_TIMEOUT_MS, OpenIMProtoLite.CONTENT_PICTURE);
+    }
+
+    /** Voice / sound (contentType=103) for single or group; same 1003 uplink as pictures. */
+    public SendResult sendVoiceMessage(String recvID, String groupID, int sessionType,
+                                       String senderNickname, String soundContentJson,
+                                       String clientMsgID, long timeoutMs) {
+        return sendPictureMessage(recvID, groupID, sessionType, senderNickname, soundContentJson,
+                clientMsgID, timeoutMs, OpenIMProtoLite.CONTENT_VOICE);
     }
 
     public SendResult sendPictureMessage(String recvID, String groupID, int sessionType,
                                          String senderNickname, String pictureContentJson,
-                                         String clientMsgID, long timeoutMs) {
+                                         String clientMsgID, long timeoutMs, int contentType) {
         final String uid;
         final WebSocket ws;
         synchronized (lock) {
@@ -294,9 +302,10 @@ public final class OpenIMWebSocket {
         }
         final String msgIncr = Long.toString(msgIncrSeq.getAndIncrement());
         final String operationID = "kgram-send-pic-" + msgIncr;
-        byte[] msgData = OpenIMProtoLite.encodePictureMsgData(
+        byte[] msgData = OpenIMProtoLite.encodeMediaMsgData(
                 uid, recvID, groupID, clientMsgID, senderNickname,
-                KgramServerConfig.PLATFORM_ANDROID, sessionType, pictureContentJson);
+                KgramServerConfig.PLATFORM_ANDROID, sessionType,
+                contentType > 0 ? contentType : OpenIMProtoLite.CONTENT_PICTURE, pictureContentJson);
         String dataB64 = Base64.encodeToString(msgData, Base64.NO_WRAP);
         JSONObject frame = new JSONObject();
         try {
