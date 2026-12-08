@@ -62,6 +62,9 @@ public final class OpenIMImClient {
     public static final class Conversation {
         public String conversationID;
         public String userID;
+        public String groupID;
+        /** OpenIM conversationType / sessionType: 1 single, 3 group. */
+        public int sessionType;
         public String showName;
         public String faceURL;
         public String latestMsgContent;
@@ -72,6 +75,22 @@ public final class OpenIMImClient {
         /** Own hasReadSeq for this conversation when returned by seq APIs. */
         public long hasReadSeq;
         public long maxSeq;
+
+        public boolean isGroup() {
+            return sessionType == OpenIMProtoLite.SESSION_GROUP
+                    || sessionType == OpenIMProtoLite.SESSION_WRITE_GROUP
+                    || (groupID != null && groupID.length() > 0)
+                    || OpenIMProtoLite.isGroupConversationID(conversationID);
+        }
+    }
+
+    public static final class GroupInfo {
+        public String groupID;
+        public String groupName;
+        public String faceURL;
+        public String ownerUserID;
+        public int memberCount;
+        public int groupType;
     }
 
     /** hasReadSeq + maxSeq for one conversation. */
@@ -195,9 +214,13 @@ public final class OpenIMImClient {
     }
 
     public static void sendTextAsync(String imToken, String recvID, String senderNickname, String text, String clientMsgID, Callback<JSONObject> cb) {
+        sendTextAsync(imToken, null, recvID, senderNickname, text, clientMsgID, cb);
+    }
+
+    public static void sendTextAsync(String imToken, String sendID, String recvID, String senderNickname, String text, String clientMsgID, Callback<JSONObject> cb) {
         EXEC.execute(() -> {
             try {
-                cb.onDone(sendText(imToken, recvID, senderNickname, text, clientMsgID));
+                cb.onDone(sendText(imToken, sendID, recvID, senderNickname, text, clientMsgID));
             } catch (Exception e) {
                 cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
             }
@@ -205,7 +228,7 @@ public final class OpenIMImClient {
     }
 
     public static void sendTextAsync(String imToken, String recvID, String senderNickname, String text, Callback<JSONObject> cb) {
-        sendTextAsync(imToken, recvID, senderNickname, text, null, cb);
+        sendTextAsync(imToken, null, recvID, senderNickname, text, null, cb);
     }
 
     /** Official friend request as the token subject. Does not force-add the peer. */
@@ -315,6 +338,46 @@ public final class OpenIMImClient {
         }
     }
 
+
+    private static void fillConversationIdentity(Conversation c, String ownerUserID) {
+        if (c == null) {
+            return;
+        }
+        if (c.sessionType <= 0 && c.conversationID != null) {
+            c.sessionType = OpenIMProtoLite.sessionTypeForConversationID(c.conversationID);
+        }
+        if ((c.groupID == null || c.groupID.length() == 0) && c.conversationID != null) {
+            c.groupID = OpenIMProtoLite.groupIDFromConversationID(c.conversationID);
+        }
+        if (c.isGroup()) {
+            if (c.sessionType <= 0) {
+                c.sessionType = OpenIMProtoLite.SESSION_GROUP;
+            }
+            if ((c.showName == null || c.showName.length() == 0) && c.groupID != null) {
+                c.showName = c.groupID;
+            }
+            return;
+        }
+        if ((c.userID == null || c.userID.length() == 0) && c.conversationID != null && c.conversationID.startsWith("si_")) {
+            String rest = c.conversationID.substring(3);
+            int idx = rest.indexOf('_');
+            if (idx > 0 && idx < rest.length() - 1) {
+                String a = rest.substring(0, idx);
+                String b = rest.substring(idx + 1);
+                if (a.equals(ownerUserID)) {
+                    c.userID = b;
+                } else if (b.equals(ownerUserID)) {
+                    c.userID = a;
+                } else {
+                    c.userID = b;
+                }
+            }
+        }
+        if (c.showName == null || c.showName.length() == 0) {
+            c.showName = c.userID;
+        }
+    }
+
     private static List<Conversation> parseConversationArray(Raw raw, String ownerUserID) throws Exception {
         List<Conversation> list = new ArrayList<>();
         if (raw == null || raw.data == null) {
@@ -358,24 +421,9 @@ public final class OpenIMImClient {
                     c.latestMsgContent = s;
                 }
             }
-            if ((c.userID == null || c.userID.length() == 0) && c.conversationID != null && c.conversationID.startsWith("si_")) {
-                String rest = c.conversationID.substring(3);
-                int idx = rest.indexOf('_');
-                if (idx > 0 && idx < rest.length() - 1) {
-                    String a = rest.substring(0, idx);
-                    String b = rest.substring(idx + 1);
-                    if (a.equals(ownerUserID)) {
-                        c.userID = b;
-                    } else if (b.equals(ownerUserID)) {
-                        c.userID = a;
-                    } else {
-                        c.userID = b;
-                    }
-                }
-            }
-            if (c.showName == null || c.showName.length() == 0) {
-                c.showName = c.userID;
-            }
+            c.sessionType = o.optInt("conversationType", o.optInt("sessionType", 0));
+            c.groupID = o.optString("groupID", "");
+            fillConversationIdentity(c, ownerUserID);
             list.add(c);
         }
         return list;
@@ -423,25 +471,9 @@ public final class OpenIMImClient {
                     if (c.latestMsgSeq <= 0) {
                         c.latestMsgSeq = o.optLong("maxSeq");
                     }
-                    // single chat: si_uidA_uidB — recover peer if userID blank
-                    if ((c.userID == null || c.userID.length() == 0) && c.conversationID != null && c.conversationID.startsWith("si_")) {
-                        String rest = c.conversationID.substring(3);
-                        int idx = rest.indexOf('_');
-                        if (idx > 0 && idx < rest.length() - 1) {
-                            String a = rest.substring(0, idx);
-                            String b = rest.substring(idx + 1);
-                            if (a.equals(ownerUserID)) {
-                                c.userID = b;
-                            } else if (b.equals(ownerUserID)) {
-                                c.userID = a;
-                            } else {
-                                c.userID = b; // fallback
-                            }
-                        }
-                    }
-                    if (c.showName == null || c.showName.length() == 0) {
-                        c.showName = c.userID;
-                    }
+                    c.sessionType = o.optInt("conversationType", o.optInt("sessionType", 0));
+                    c.groupID = o.optString("groupID", "");
+                    fillConversationIdentity(c, ownerUserID);
                     list.add(c);
                 }
             }
@@ -496,12 +528,30 @@ public final class OpenIMImClient {
      */
     public static ApiResult<HistoryPage> searchHistory(String sendID, String recvID, String imToken,
                                                        long beforeSeq, int limit) throws Exception {
-        String convID = singleConversationID(sendID, recvID);
+        return searchHistoryByConversation(sendID, singleConversationID(sendID, recvID), imToken, beforeSeq, limit);
+    }
+
+    public static void searchHistoryByConversationAsync(String ownerUserID, String conversationID, String imToken,
+                                                        long beforeSeq, int limit, Callback<HistoryPage> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(searchHistoryByConversation(ownerUserID, conversationID, imToken, beforeSeq, limit));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
+            }
+        });
+    }
+
+    public static ApiResult<HistoryPage> searchHistoryByConversation(String ownerUserID, String convID, String imToken,
+                                                                     long beforeSeq, int limit) throws Exception {
+        if (convID == null || convID.length() == 0) {
+            return new ApiResult<>(1001, "conversationID required", "", null, null);
+        }
         int lim = Math.max(1, Math.min(limit <= 0 ? 100 : limit, KgramHistoryPolicy.MAX_PULL_NUM));
         JSONArray conversationIDs = new JSONArray();
         conversationIDs.put(convID);
         JSONObject seqBody = new JSONObject();
-        seqBody.put("userID", sendID);
+        seqBody.put("userID", ownerUserID);
         seqBody.put("conversationIDs", conversationIDs);
         Raw seqRaw = post(KgramServerConfig.IM_API + "/msg/get_conversations_has_read_and_max_seq", seqBody, imToken);
         if (seqRaw.errCode != 0) {
@@ -743,33 +793,112 @@ public final class OpenIMImClient {
     }
 
     public static ApiResult<JSONObject> sendText(String imToken, String recvID, String senderNickname, String text) throws Exception {
-        return sendText(imToken, recvID, senderNickname, text, null);
+        return sendText(imToken, null, recvID, senderNickname, text, null);
+    }
+
+    public static ApiResult<JSONObject> sendText(String imToken, String recvID, String senderNickname, String text, String clientMsgID) throws Exception {
+        return sendText(imToken, null, recvID, senderNickname, text, clientMsgID);
     }
 
     /**
-     * Send a 1:1 text message through the kgram gateway. The gateway authenticates
-     * the user IM token and forces sendID to that user; the client cannot impersonate.
+     * Send text via official OpenIM WSS uplink (reqIdentifier=1003).
+     * Does not call admin {@code /msg/send_msg} or gateway HTTP {@code /v1/messages/send}.
+     * {@code sendID} must be the logged-in user (token subject).
      */
-    public static ApiResult<JSONObject> sendText(String imToken, String recvID, String senderNickname, String text, String clientMsgID) throws Exception {
+    public static ApiResult<JSONObject> sendText(String imToken, String sendID, String recvID,
+                                                 String senderNickname, String text, String clientMsgID) throws Exception {
         if (clientMsgID == null || clientMsgID.length() == 0) {
             clientMsgID = UUID.randomUUID().toString();
         }
-        JSONObject body = new JSONObject();
-        body.put("recvID", recvID);
-        body.put("senderNickname", senderNickname != null ? senderNickname : "");
-        body.put("text", text);
-        body.put("clientMsgID", clientMsgID);
-        Raw raw = post(KgramServerConfig.GATEWAY_API + "/v1/messages/send", body, imToken);
-        if (raw.data == null) {
-            raw.data = new JSONObject();
+        if (sendID == null || sendID.length() == 0) {
+            // Prefer the WS session user; bridge always passes sendID explicitly.
+            sendID = "";
         }
+        OpenIMWebSocket ws = OpenIMWebSocket.getInstance();
+        // If the live WS session belongs to another user, restart it as sendID before sending
+        // (c76fc756). Only when sendID is given: legacy callers pass null and reuse the session.
+        restartWebSocketIfUserMismatch(ws, sendID);
+        if (!ws.isConnected()) {
+            if (sendID.length() == 0) {
+                return new ApiResult<>(-1, "sendID required to start websocket", "", null, null);
+            }
+            ws.start(sendID, imToken);
+            for (int i = 0; i < 50 && !ws.isConnected(); i++) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        OpenIMWebSocket.SendResult sr = ws.sendTextMessage(recvID, senderNickname, text, clientMsgID);
+        JSONObject data = sr.data != null ? sr.data : new JSONObject();
         try {
-            if (!raw.data.has("clientMsgID") || raw.data.optString("clientMsgID").length() == 0) {
-                raw.data.put("clientMsgID", clientMsgID);
+            if (!data.has("clientMsgID") || data.optString("clientMsgID").length() == 0) {
+                data.put("clientMsgID", clientMsgID);
             }
         } catch (Exception ignore) {
         }
-        return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, raw.data, raw.raw);
+        return new ApiResult<>(sr.errCode, sr.errMsg, "", data, data.toString());
+    }
+
+    /**
+     * Ported from c76fc756 (feat/android-use-kgram-gateway): if the current WS session is
+     * authenticated as a different user than {@code sendID}, stop it so the caller reconnects
+     * as {@code sendID}. No-op when sendID is empty or no session user is known.
+     */
+    private static void restartWebSocketIfUserMismatch(OpenIMWebSocket ws, String sendID) {
+        if (sendID == null || sendID.length() == 0) {
+            return;
+        }
+        String wsUser = ws.getUserID();
+        if (wsUser != null && wsUser.length() > 0 && !wsUser.equals(sendID)) {
+            ws.stop();
+        }
+    }
+
+    public static void sendGroupTextAsync(String imToken, String sendID, String groupID, String senderNickname,
+                                          String text, String clientMsgID, Callback<JSONObject> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(sendGroupText(imToken, sendID, groupID, senderNickname, text, clientMsgID));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
+            }
+        });
+    }
+
+    public static ApiResult<JSONObject> sendGroupText(String imToken, String sendID, String groupID,
+                                                      String senderNickname, String text, String clientMsgID) throws Exception {
+        if (clientMsgID == null || clientMsgID.length() == 0) {
+            clientMsgID = UUID.randomUUID().toString();
+        }
+        if (sendID == null || sendID.length() == 0) {
+            return new ApiResult<>(-1, "sendID required", "", null, null);
+        }
+        OpenIMWebSocket ws = OpenIMWebSocket.getInstance();
+        restartWebSocketIfUserMismatch(ws, sendID);
+        if (!ws.isConnected()) {
+            ws.start(sendID, imToken);
+            for (int i = 0; i < 50 && !ws.isConnected(); i++) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        OpenIMWebSocket.SendResult sr = ws.sendGroupTextMessage(groupID, senderNickname, text, clientMsgID);
+        JSONObject data = sr.data != null ? sr.data : new JSONObject();
+        try {
+            if (!data.has("clientMsgID") || data.optString("clientMsgID").length() == 0) {
+                data.put("clientMsgID", clientMsgID);
+            }
+        } catch (Exception ignore) {
+        }
+        return new ApiResult<>(sr.errCode, sr.errMsg, "", data, data.toString());
     }
 
     /**
@@ -917,6 +1046,137 @@ public final class OpenIMImClient {
         return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, raw.errCode == 0, raw.raw);
     }
 
+
+
+    public static void createGroupAsync(String ownerUserID, String groupName, java.util.List<String> memberUserIDs,
+                                        String imToken, Callback<GroupInfo> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(createGroup(ownerUserID, groupName, memberUserIDs, imToken));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
+            }
+        });
+    }
+
+    public static ApiResult<GroupInfo> createGroup(String ownerUserID, String groupName,
+                                                   java.util.List<String> memberUserIDs, String imToken) throws Exception {
+        JSONObject groupInfo = new JSONObject();
+        groupInfo.put("groupName", groupName != null ? groupName : "Group");
+        groupInfo.put("groupType", 2); // WorkingGroup → OpenIM stores as super group
+        JSONArray members = new JSONArray();
+        if (memberUserIDs != null) {
+            for (String id : memberUserIDs) {
+                if (id != null && id.length() > 0 && !id.equals(ownerUserID)) {
+                    members.put(id);
+                }
+            }
+        }
+        JSONObject body = new JSONObject();
+        body.put("ownerUserID", ownerUserID);
+        body.put("groupInfo", groupInfo);
+        body.put("memberUserIDs", members);
+        body.put("adminUserIDs", new JSONArray());
+        Raw raw = post(KgramServerConfig.IM_API + "/group/create_group", body, imToken);
+        if (raw.errCode != 0) {
+            return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, null, raw.raw);
+        }
+        GroupInfo g = parseGroupInfo(raw.data != null ? raw.data.optJSONObject("groupInfo") : null);
+        return new ApiResult<>(0, "", "", g, raw.raw);
+    }
+
+    public static void joinGroupAsync(String groupID, String reqMessage, String imToken, Callback<Boolean> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(joinGroup(groupID, reqMessage, imToken));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", false, null));
+            }
+        });
+    }
+
+    public static ApiResult<Boolean> joinGroup(String groupID, String reqMessage, String imToken) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("groupID", groupID);
+        body.put("reqMessage", reqMessage != null ? reqMessage : "");
+        body.put("joinSource", 3); // search/join
+        Raw raw = post(KgramServerConfig.IM_API + "/group/join_group", body, imToken);
+        return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, raw.errCode == 0, raw.raw);
+    }
+
+    public static void inviteToGroupAsync(String groupID, java.util.List<String> invitedUserIDs, String reason,
+                                          String imToken, Callback<Boolean> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(inviteToGroup(groupID, invitedUserIDs, reason, imToken));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", false, null));
+            }
+        });
+    }
+
+    public static ApiResult<Boolean> inviteToGroup(String groupID, java.util.List<String> invitedUserIDs,
+                                                   String reason, String imToken) throws Exception {
+        JSONArray arr = new JSONArray();
+        if (invitedUserIDs != null) {
+            for (String id : invitedUserIDs) {
+                if (id != null && id.length() > 0) arr.put(id);
+            }
+        }
+        JSONObject body = new JSONObject();
+        body.put("groupID", groupID);
+        body.put("reason", reason != null ? reason : "");
+        body.put("invitedUserIDs", arr);
+        Raw raw = post(KgramServerConfig.IM_API + "/group/invite_user_to_group", body, imToken);
+        return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, raw.errCode == 0, raw.raw);
+    }
+
+    public static void getJoinedGroupsAsync(String userID, String imToken, Callback<java.util.List<GroupInfo>> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(getJoinedGroups(userID, imToken));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
+            }
+        });
+    }
+
+    public static ApiResult<java.util.List<GroupInfo>> getJoinedGroups(String userID, String imToken) throws Exception {
+        JSONObject pagination = new JSONObject();
+        pagination.put("pageNumber", 1);
+        pagination.put("showNumber", 100);
+        JSONObject body = new JSONObject();
+        body.put("fromUserID", userID);
+        body.put("pagination", pagination);
+        Raw raw = post(KgramServerConfig.IM_API + "/group/get_joined_group_list", body, imToken);
+        if (raw.errCode != 0) {
+            return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, null, raw.raw);
+        }
+        java.util.List<GroupInfo> list = new java.util.ArrayList<>();
+        if (raw.data != null) {
+            JSONArray arr = raw.data.optJSONArray("groups");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    GroupInfo g = parseGroupInfo(arr.optJSONObject(i));
+                    if (g != null) list.add(g);
+                }
+            }
+        }
+        return new ApiResult<>(0, "", "", list, raw.raw);
+    }
+
+    private static GroupInfo parseGroupInfo(JSONObject o) {
+        if (o == null) return null;
+        GroupInfo g = new GroupInfo();
+        g.groupID = o.optString("groupID");
+        g.groupName = o.optString("groupName");
+        g.faceURL = o.optString("faceURL");
+        g.ownerUserID = o.optString("ownerUserID");
+        g.memberCount = o.optInt("memberCount");
+        g.groupType = o.optInt("groupType");
+        if (g.groupID == null || g.groupID.length() == 0) return null;
+        return g;
+    }
 
     public static void updateUserInfoAsync(String userID, String nickname, String faceURL, String imToken,
                                            Callback<Boolean> cb) {

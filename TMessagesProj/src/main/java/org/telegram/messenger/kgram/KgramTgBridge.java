@@ -327,6 +327,65 @@ public final class KgramTgBridge {
         return Long.toString(tgUserId);
     }
 
+    /** Resolve OpenIM peer userID (dialogId>0) or groupID (dialogId<0). */
+    public static String openImTargetId(Context ctx, long dialogId) {
+        if (dialogId > 0) {
+            return openImId(dialogId);
+        }
+        if (dialogId < 0) {
+            return KgramGroupIds.groupIdForDialog(ctx, dialogId);
+        }
+        return null;
+    }
+
+    public static String conversationIdForDialog(Context ctx, String me, long dialogId) {
+        if (dialogId > 0) {
+            return OpenIMImClient.singleConversationID(me, openImId(dialogId));
+        }
+        if (dialogId < 0) {
+            String gid = KgramGroupIds.groupIdForDialog(ctx, dialogId);
+            return OpenIMProtoLite.groupConversationID(gid);
+        }
+        return null;
+    }
+
+    private static TLRPC.TL_chat toGroupChat(Context ctx, String groupID, String title) {
+        long chatId = KgramGroupIds.chatIdForGroup(ctx, groupID);
+        TLRPC.TL_chat chat = new TLRPC.TL_chat();
+        chat.id = chatId;
+        chat.title = !TextUtils.isEmpty(title) ? title : (groupID != null ? groupID : ("group-" + chatId));
+        chat.participants_count = 0;
+        chat.date = (int) (System.currentTimeMillis() / 1000L);
+        chat.version = 1;
+        chat.photo = new TLRPC.TL_chatPhotoEmpty();
+        chat.flags |= 1; // creator-ish flags unused; keep simple
+        return chat;
+    }
+
+    private static TLRPC.TL_message buildGroupMessage(String me, String groupID, long dialogId, String sendID,
+                                                     String text, long sendTimeMs, int id, boolean out,
+                                                     boolean sending, boolean outUnread) {
+        long myId = parseUserId(me);
+        long fromId = out ? myId : parseUserId(sendID);
+        TLRPC.TL_message msg = new TLRPC.TL_message();
+        msg.id = id == 0 ? 1 : id;
+        msg.message = text != null ? text : "";
+        int date = sendTimeMs > 0 ? (int) (sendTimeMs / 1000L) : (int) (System.currentTimeMillis() / 1000L);
+        msg.date = date;
+        msg.dialog_id = dialogId;
+        msg.unread = out && outUnread;
+        msg.media_unread = false;
+        msg.out = out;
+        msg.send_state = sending ? MessageObject.MESSAGE_SEND_STATE_SENDING : MessageObject.MESSAGE_SEND_STATE_SENT;
+        msg.peer_id = new TLRPC.TL_peerChat();
+        msg.peer_id.chat_id = -dialogId;
+        msg.from_id = new TLRPC.TL_peerUser();
+        msg.from_id.user_id = fromId != 0 ? fromId : myId;
+        msg.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
+        msg.attachPath = "";
+        return msg;
+    }
+
     private static TLRPC.TL_user toUser(String userID, String nickname, String phoneHint) {
         TLRPC.TL_user user = new TLRPC.TL_user();
         user.id = parseUserId(userID);
@@ -551,11 +610,25 @@ public final class KgramTgBridge {
             }
         }
 
+        Context appCtx = org.telegram.messenger.ApplicationLoader.applicationContext;
         List<OpenIMImClient.Conversation> convs = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
+        Set<String> seenUsers = new HashSet<>();
+        Set<String> seenGroups = new HashSet<>();
         if (convRes != null && convRes.ok() && convRes.data != null) {
             for (OpenIMImClient.Conversation c : convRes.data) {
                 if (c == null) continue;
+                if (c.isGroup()) {
+                    if (c.groupID == null || c.groupID.length() == 0) {
+                        c.groupID = OpenIMProtoLite.groupIDFromConversationID(c.conversationID);
+                    }
+                    if (c.groupID == null || c.groupID.length() == 0) {
+                        continue;
+                    }
+                    if (seenGroups.add(c.groupID)) {
+                        convs.add(c);
+                    }
+                    continue;
+                }
                 if ((c.userID == null || c.userID.length() == 0) && c.conversationID != null && c.conversationID.startsWith("si_")) {
                     String rest = c.conversationID.substring(3);
                     int idx = rest.indexOf('_');
@@ -568,14 +641,14 @@ public final class KgramTgBridge {
                 if (c.userID == null || c.userID.length() == 0 || c.userID.equals(me)) {
                     continue;
                 }
-                if (seen.add(c.userID)) {
+                if (seenUsers.add(c.userID)) {
                     convs.add(c);
                 }
             }
         }
         // Friends without an existing conversation still appear as empty chats.
         for (OpenIMImClient.UserInfo u : names.values()) {
-            if (u.userID == null || u.userID.equals(me) || !seen.add(u.userID)) {
+            if (u.userID == null || u.userID.equals(me) || !seenUsers.add(u.userID)) {
                 continue;
             }
             // Only auto-add actual friends as empty dialogs; all-users stay in contacts.
@@ -589,7 +662,7 @@ public final class KgramTgBridge {
                 }
             }
             if (!isFriend) {
-                seen.remove(u.userID);
+                seenUsers.remove(u.userID);
                 continue;
             }
             OpenIMImClient.Conversation c = new OpenIMImClient.Conversation();
@@ -608,35 +681,49 @@ public final class KgramTgBridge {
 
         ArrayList<TLRPC.Dialog> keep = new ArrayList<>();
         for (OpenIMImClient.Conversation c : convs) {
-            long peerId = parseUserId(c.userID);
-            if (peerId == 0) continue;
-
+            final boolean group = c.isGroup();
+            long dialogId;
             String title = c.showName;
-            if (TextUtils.isEmpty(title) && names.containsKey(c.userID)) {
-                title = names.get(c.userID).nickname;
+            if (group) {
+                if (c.groupID == null || c.groupID.length() == 0) continue;
+                dialogId = KgramGroupIds.dialogIdForGroup(appCtx, c.groupID);
+                if (dialogId >= 0) continue;
+                if (TextUtils.isEmpty(title)) {
+                    title = c.groupID;
+                }
+                TLRPC.TL_chat chat = toGroupChat(appCtx, c.groupID, title);
+                mc.putChat(chat, false);
+            } else {
+                long peerId = parseUserId(c.userID);
+                if (peerId == 0) continue;
+                dialogId = peerId;
+                if (TextUtils.isEmpty(title) && names.containsKey(c.userID)) {
+                    title = names.get(c.userID).nickname;
+                }
+                if (TextUtils.isEmpty(title)) {
+                    title = c.userID;
+                }
+                TLRPC.TL_user user = toUser(c.userID, title, null);
+                mc.putUser(user, false);
             }
-            if (TextUtils.isEmpty(title)) {
-                title = c.userID;
-            }
-
-            TLRPC.TL_user user = toUser(c.userID, title, null);
-            mc.putUser(user, false);
 
             TLRPC.TL_dialog dialog = new TLRPC.TL_dialog();
-            dialog.id = peerId;
-            dialog.peer = new TLRPC.TL_peerUser();
-            dialog.peer.user_id = peerId;
+            dialog.id = dialogId;
+            if (group) {
+                dialog.peer = new TLRPC.TL_peerChat();
+                dialog.peer.chat_id = -dialogId;
+            } else {
+                dialog.peer = new TLRPC.TL_peerUser();
+                dialog.peer.user_id = dialogId;
+            }
             dialog.folder_id = 0;
             int topId = c.latestMsgSeq > 0 ? (int) Math.min(c.latestMsgSeq, Integer.MAX_VALUE) : Math.max(1, c.unreadCount + 1);
             dialog.top_message = topId;
-            // Unread badge must come from OpenIM conversation.unreadCount.
             dialog.unread_count = Math.max(0, c.unreadCount);
-            // Inbox from unreadCount; outbox ONLY from real peer hasRead receipts.
             dialog.read_inbox_max_id = Math.max(0, topId - dialog.unread_count);
-            Integer knownOut = peerHasReadApplied.get(peerId);
+            Integer knownOut = peerHasReadApplied.get(dialogId);
             dialog.read_outbox_max_id = knownOut != null ? knownOut : 0;
             dialog.notify_settings = new TLRPC.TL_peerNotifySettings();
-            // Ensure muted flag does not hide badge for demo.
             dialog.notify_settings.mute_until = 0;
 
             long sendTimeMs = c.latestMsgSendTime;
@@ -647,16 +734,20 @@ public final class KgramTgBridge {
 
             String preview = c.latestMsgContent != null ? c.latestMsgContent : "";
             boolean topOut = me != null && me.equals(c.latestMsgSendID);
-            // Double-check only when peer hasReadSeq (applied) covers this top message.
             boolean topOutUnread = topOut && topId > dialog.read_outbox_max_id;
-            TLRPC.TL_message top = buildMessage(me, c.userID, preview, sendTimeMs, topId, topOut, false, topOutUnread);
+            TLRPC.TL_message top;
+            if (group) {
+                top = buildGroupMessage(me, c.groupID, dialogId, c.latestMsgSendID, preview, sendTimeMs, topId, topOut, false, topOutUnread);
+            } else {
+                top = buildMessage(me, c.userID, preview, sendTimeMs, topId, topOut, false, topOutUnread);
+            }
             MessageObject mo = new MessageObject(account, top, false, false);
             ArrayList<MessageObject> arr = new ArrayList<>();
             arr.add(mo);
-            mc.dialogMessage.put(peerId, arr);
-            mc.dialogs_dict.put(peerId, dialog);
-            mc.dialogs_read_inbox_max.put(peerId, dialog.read_inbox_max_id);
-            mc.dialogs_read_outbox_max.put(peerId, dialog.read_outbox_max_id);
+            mc.dialogMessage.put(dialogId, arr);
+            mc.dialogs_dict.put(dialogId, dialog);
+            mc.dialogs_read_inbox_max.put(dialogId, dialog.read_inbox_max_id);
+            mc.dialogs_read_outbox_max.put(dialogId, dialog.read_outbox_max_id);
             keep.add(dialog);
         }
 
@@ -669,6 +760,95 @@ public final class KgramTgBridge {
         NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.dialogsNeedReload);
         NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE);
         ensureWebSocket();
+    }
+
+
+    /**
+     * Create an OpenIM working/super group with the given members (user tokens).
+     * On success inserts a TG chat dialog and notifies {@link NotificationCenter#chatDidCreated}.
+     */
+    public static boolean createGroupOpenIM(final int account, final String title,
+                                            final java.util.ArrayList<Long> memberDialogIds,
+                                            final org.telegram.ui.ActionBar.BaseFragment fragment) {
+        Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+        if (!enabled(ctx)) {
+            return false;
+        }
+        final String me = KgramSession.userID(ctx);
+        final String token = KgramSession.imToken(ctx);
+        java.util.ArrayList<String> members = new java.util.ArrayList<>();
+        if (memberDialogIds != null) {
+            for (Long id : memberDialogIds) {
+                if (id == null || id <= 0) continue;
+                members.add(openImId(id));
+            }
+        }
+        final String name = title != null && title.trim().length() > 0 ? title.trim() : "Group";
+        OpenIMImClient.createGroupAsync(me, name, members, token, result -> AndroidUtilities.runOnUIThread(() -> {
+            if (result == null || !result.ok() || result.data == null || result.data.groupID == null) {
+                FileLog.e("kgram create group fail " + (result == null ? "null" : result.errCode + "/" + result.errMsg));
+                NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.chatDidFailCreate);
+                try {
+                    if (fragment != null && fragment.getParentActivity() != null) {
+                        Toast.makeText(fragment.getParentActivity(),
+                                "建群失败: " + (result != null ? result.errMsg : "unknown"),
+                                Toast.LENGTH_LONG).show();
+                    }
+                } catch (Throwable ignore) {
+                }
+                return;
+            }
+            OpenIMImClient.GroupInfo g = result.data;
+            long dialogId = KgramGroupIds.dialogIdForGroup(ctx, g.groupID);
+            MessagesController mc = MessagesController.getInstance(account);
+            String gTitle = g.groupName != null && g.groupName.length() > 0 ? g.groupName : name;
+            TLRPC.TL_chat chat = toGroupChat(ctx, g.groupID, gTitle);
+            mc.putChat(chat, false);
+            TLRPC.TL_dialog dialog = new TLRPC.TL_dialog();
+            dialog.id = dialogId;
+            dialog.peer = new TLRPC.TL_peerChat();
+            dialog.peer.chat_id = chat.id;
+            dialog.top_message = 0;
+            dialog.unread_count = 0;
+            dialog.notify_settings = new TLRPC.TL_peerNotifySettings();
+            dialog.last_message_date = (int) (System.currentTimeMillis() / 1000L);
+            mc.dialogs_dict.put(dialogId, dialog);
+            try {
+                ArrayList<TLRPC.Dialog> folder = mc.getDialogs(0);
+                if (folder != null) {
+                    folder.add(0, dialog);
+                }
+            } catch (Throwable ignore) {
+            }
+            NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.dialogsNeedReload);
+            NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.chatDidCreated, chat.id);
+            FileLog.d("kgram create group ok id=" + g.groupID + " dialog=" + dialogId);
+            // Optional: invite again is unnecessary — create_group already took members.
+            forceReloadDialogsOpenIM(account, true);
+        }));
+        return true;
+    }
+
+    /** Join an existing OpenIM group by groupID, then refresh dialogs. */
+    public static boolean joinGroupOpenIM(final int account, final String groupID, final String reqMessage) {
+        Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+        if (!enabled(ctx) || groupID == null || groupID.length() == 0) {
+            return false;
+        }
+        final String token = KgramSession.imToken(ctx);
+        OpenIMImClient.joinGroupAsync(groupID, reqMessage, token, result -> AndroidUtilities.runOnUIThread(() -> {
+            if (result == null || !result.ok()) {
+                FileLog.e("kgram join group fail " + (result == null ? "null" : result.errCode + "/" + result.errMsg));
+                try {
+                    Toast.makeText(ctx, "加群失败: " + (result != null ? result.errMsg : "unknown"), Toast.LENGTH_LONG).show();
+                } catch (Throwable ignore) {
+                }
+                return;
+            }
+            KgramGroupIds.dialogIdForGroup(ctx, groupID);
+            forceReloadDialogsOpenIM(account, true);
+        }));
+        return true;
     }
 
     /** Force-refresh OpenIM conversation list (pull-to-refresh / onResume). */
@@ -698,13 +878,20 @@ public final class KgramTgBridge {
                                              final int last_message_id, final int mode, final int loadIndex,
                                              final boolean fromCache) {
         Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
-        if (!enabled(ctx) || dialogId <= 0 || mode != 0) {
+        if (!enabled(ctx) || dialogId == 0 || mode != 0) {
             return false;
         }
+        final boolean isGroup = dialogId < 0;
         final String me = KgramSession.userID(ctx);
-        final String peer = openImId(dialogId);
+        final String peer = isGroup ? null : openImId(dialogId);
+        final String groupID = isGroup ? KgramGroupIds.groupIdForDialog(ctx, dialogId) : null;
+        if (isGroup && (groupID == null || groupID.length() == 0)) {
+            return false;
+        }
         final String token = KgramSession.imToken(ctx);
-        final String convID = OpenIMImClient.singleConversationID(me, peer);
+        final String convID = isGroup
+                ? OpenIMProtoLite.groupConversationID(groupID)
+                : OpenIMImClient.singleConversationID(me, peer);
         // Watching is owned by ChatActivity onResume/onPause only.
         ensureWebSocket();
 
@@ -718,20 +905,31 @@ public final class KgramTgBridge {
         // Always hit OpenIM REST for initial open / pull-to-refresh / older pagination (no polling).
         final long beforeSeq = initial ? 0L : Math.max(0L, (long) max_id);
         final int pullLimit = Math.max(count > 0 ? count : 50, 50);
-        OpenIMImClient.searchHistoryAsync(me, peer, token, beforeSeq, pullLimit, result -> {
+        OpenIMImClient.searchHistoryByConversationAsync(me, convID, token, beforeSeq, pullLimit, result -> {
                     java.util.ArrayList<String> ids = new java.util.ArrayList<>();
                     ids.add(convID);
                     OpenIMImClient.getHasReadAndMaxSeqAsync(me, ids, token, selfSeqRes -> {
-                        OpenIMImClient.getPeerHasReadSeqAsync(peer, convID, token, peerRes -> AndroidUtilities.runOnUIThread(() -> {
+                        final java.util.concurrent.atomic.AtomicReference<OpenIMImClient.ApiResult<Long>> peerRef =
+                                new java.util.concurrent.atomic.AtomicReference<>(null);
+                        Runnable paint = () -> {
                     MessagesController mc = MessagesController.getInstance(account);
                     TLRPC.TL_messages_messages res = new TLRPC.TL_messages_messages();
-                    TLRPC.User peerUser = mc.getUser(dialogId);
-                    if (peerUser != null) {
-                        res.users.add(peerUser);
+                    if (isGroup) {
+                        TLRPC.Chat chat = mc.getChat(-dialogId);
+                        if (chat == null) {
+                            chat = toGroupChat(ctx, groupID, groupID);
+                            mc.putChat(chat, false);
+                        }
+                        res.chats.add(chat);
                     } else {
-                        TLRPC.TL_user created = toUser(peer, peer, null);
-                        mc.putUser(created, false);
-                        res.users.add(created);
+                        TLRPC.User peerUser = mc.getUser(dialogId);
+                        if (peerUser != null) {
+                            res.users.add(peerUser);
+                        } else {
+                            TLRPC.TL_user created = toUser(peer, peer, null);
+                            mc.putUser(created, false);
+                            res.users.add(created);
+                        }
                     }
                     TLRPC.User self = UserConfig.getInstance(account).getCurrentUser();
                     if (self != null) {
@@ -750,7 +948,8 @@ public final class KgramTgBridge {
                     if (appliedOut != null) {
                         peerHasRead = Math.max(peerHasRead, appliedOut);
                     }
-                    if (peerRes != null && peerRes.ok() && peerRes.data != null) {
+                    OpenIMImClient.ApiResult<Long> peerRes = peerRef.get();
+                    if (!isGroup && peerRes != null && peerRes.ok() && peerRes.data != null) {
                         int fromApi = (int) Math.min(Math.max(peerRes.data, 0), Integer.MAX_VALUE);
                         if (fromApi > peerHasRead) {
                             peerHasRead = fromApi;
@@ -775,11 +974,15 @@ public final class KgramTgBridge {
                             if (KgramReadDedupPolicy.alreadySeen(seenSeq, seenClient, seq, m.clientMsgID, m.serverMsgID)) {
                                 continue;
                             }
-                            // seq<=0 → negative local id (never synthetic 1,2,3…)
                             int id = KgramHistoryPolicy.messageIdForSeq(seq, localMsgId.getAndDecrement());
                             boolean out = me.equals(m.sendID);
                             boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHasRead);
-                            TLRPC.TL_message msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
+                            TLRPC.TL_message msg;
+                            if (isGroup) {
+                                msg = buildGroupMessage(me, groupID, dialogId, m.sendID, m.text, m.sendTime, id, out, false, outUnread);
+                            } else {
+                                msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
+                            }
                             try {
                                 long from = parseUserId(m.sendID);
                                 msg.from_id = new TLRPC.TL_peerUser();
@@ -793,7 +996,6 @@ public final class KgramTgBridge {
                             heldMax = KgramHistoryPolicy.advanceHeldMax(heldMax, seq);
                             if (seq > 0 && seq < minSeq) minSeq = seq;
                         }
-                        // Merge into disk cache — never overwrite/truncate away other pages.
                         KgramMessageCache.mergeAndSave(org.telegram.messenger.ApplicationLoader.applicationContext,
                                 convID, page.messages);
                     }
@@ -827,7 +1029,6 @@ public final class KgramTgBridge {
                             }
                         }
                     }
-                    // isEnd only when oldest window begin<=1 / text at seq1 — never on empty filtered page.
                     boolean isEnd = KgramHistoryPolicy.computeIsEnd(
                             result.ok(), windowBegin, minSeq == Long.MAX_VALUE ? Long.MAX_VALUE : minSeq,
                             serverIsEnd, built.size());
@@ -841,9 +1042,17 @@ public final class KgramTgBridge {
                     mc.processLoadedMessages(res, res.messages.size(), dialogId, 0, endCheckCount, max_id, 0, false, classGuid,
                             0, last_message_id, 0, 0, load_type, isEnd, mode, 0, loadIndex, false, 0, true, false, null);
                     if (initial && Math.max(heldMax, serverTip) > 0 && Boolean.TRUE.equals(watchedDialogs.get(dialogId))) {
-                        markConversationReadOpenIM(me, peer, Math.max(heldMax, serverTip), token);
+                        markConversationReadOpenIM(me, isGroup ? groupID : peer, Math.max(heldMax, serverTip), token, isGroup);
                     }
-                        }));
+                        };
+                        if (isGroup) {
+                            AndroidUtilities.runOnUIThread(paint);
+                        } else {
+                            OpenIMImClient.getPeerHasReadSeqAsync(peer, convID, token, peerRes -> AndroidUtilities.runOnUIThread(() -> {
+                                peerRef.set(peerRes);
+                                paint.run();
+                            }));
+                        }
                     });
                 });
         return true;
@@ -852,7 +1061,7 @@ public final class KgramTgBridge {
     /** Intercept text send for OpenIM peers. */
     public static boolean sendTextOpenIM(final int account, final SendMessagesHelper.SendMessageParams params) {
         Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
-        if (!enabled(ctx) || params == null || params.peer <= 0) {
+        if (!enabled(ctx) || params == null || params.peer == 0) {
             return false;
         }
         if (params.message == null || params.message.length() == 0) {
@@ -864,17 +1073,24 @@ public final class KgramTgBridge {
             return false;
         }
         final String me = KgramSession.userID(ctx);
-        final String peer = openImId(params.peer);
+        final long dialogId = params.peer;
+        final boolean isGroup = dialogId < 0;
+        final String peer = isGroup ? null : openImId(dialogId);
+        final String groupID = isGroup ? KgramGroupIds.groupIdForDialog(ctx, dialogId) : null;
+        if (isGroup && (groupID == null || groupID.length() == 0)) {
+            return false;
+        }
         final String nick = KgramSession.nickname(ctx);
         final String textMsg = params.message;
-        final long dialogId = params.peer;
         final int localId = localMsgId.getAndDecrement();
         final String clientMsgID = java.util.UUID.randomUUID().toString();
 
         pendingLocalClientMsg.put(localId, clientMsgID);
         pendingClientLocalId.put(clientMsgID, localId);
 
-        TLRPC.TL_message local = buildMessage(me, peer, textMsg, System.currentTimeMillis(), localId, true, true, true);
+        TLRPC.TL_message local = isGroup
+                ? buildGroupMessage(me, groupID, dialogId, me, textMsg, System.currentTimeMillis(), localId, true, true, true)
+                : buildMessage(me, peer, textMsg, System.currentTimeMillis(), localId, true, true, true);
         local.send_state = MessageObject.MESSAGE_SEND_STATE_SENDING;
         MessageObject mo = new MessageObject(account, local, true, false);
         ArrayList<MessageObject> arr = new ArrayList<>();
@@ -883,6 +1099,22 @@ public final class KgramTgBridge {
         NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.didReceiveNewMessages, dialogId, arr, false, 0);
 
         final String token = KgramSession.imToken(ctx);
+        ensureWebSocket();
+        Runnable doSend = () -> {
+            if (isGroup) {
+                OpenIMImClient.sendGroupTextAsync(token, me, groupID, nick, textMsg, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
+                    handleSendTextResult(account, ctx, me, peer, groupID, dialogId, isGroup, localId, clientMsgID, textMsg, local, result);
+                }));
+            } else {
+                OpenIMImClient.sendTextAsync(token, me, peer, nick, textMsg, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
+                    handleSendTextResult(account, ctx, me, peer, null, dialogId, false, localId, clientMsgID, textMsg, local, result);
+                }));
+            }
+        };
+        if (isGroup) {
+            doSend.run();
+            return true;
+        }
         // friendVerify: confirm mutual friendship before send. requestFriend is only a
         // side-effect for non-friends and must not be treated as send authorization.
         OpenIMImClient.isFriendAsync(me, peer, token, friendRes -> {
@@ -914,144 +1146,99 @@ public final class KgramTgBridge {
                 }));
                 return;
             }
-            OpenIMImClient.sendTextAsync(token, peer, nick, textMsg, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
-                    MessagesController mc = MessagesController.getInstance(account);
-                    if (!result.ok()) {
-                        // Keep the same bubble; flip to error in-place (no delete+re-add pop).
-                        clearPendingMaps(localId, clientMsgID);
-                        FileLog.e("kgram send fail " + result.errCode + " " + result.errMsg + " " + result.errDlt
-                                + " " + KgramSendPolicy.describeSendFailure(result.errCode));
-                        local.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
-                        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.messageSendError, localId);
-                        if (result.errCode == KgramSendPolicy.ERR_NOT_PEERS_FRIEND) {
-                            try {
-                                Toast.makeText(ctx, KgramSendPolicy.notFriendUserMessage(false), Toast.LENGTH_LONG).show();
-                            } catch (Throwable ignore) {
-                            }
-                        }
-                        return;
-                    }
-
-                    String gotClient = clientMsgID;
-                    String serverMsgID = null;
-                    long seq = 0;
-                    long sendTime = System.currentTimeMillis();
-                    try {
-                        if (result.data != null) {
-                            JSONObject sendRes = result.data.optJSONObject("sendMsg");
-                            if (sendRes == null) {
-                                sendRes = result.data;
-                            }
-                            String c = sendRes.optString("clientMsgID", "");
-                            if (c.length() == 0) {
-                                c = result.data.optString("clientMsgID", "");
-                            }
-                            if (c.length() > 0) {
-                                gotClient = c;
-                            }
-                            serverMsgID = sendRes.optString("serverMsgID", "");
-                            if (serverMsgID.length() == 0) {
-                                serverMsgID = result.data.optString("serverMsgID", "");
-                            }
-                            if (serverMsgID != null && serverMsgID.length() == 0) {
-                                serverMsgID = null;
-                            }
-                            seq = sendRes.optLong("seq", 0);
-                            if (seq <= 0) {
-                                seq = result.data.optLong("seq", 0);
-                            }
-                            long st = sendRes.optLong("sendTime", 0);
-                            if (st <= 0) {
-                                st = result.data.optLong("sendTime", 0);
-                            }
-                            if (st > 0) {
-                                sendTime = st;
-                            }
-                        }
-                    } catch (Throwable t) {
-                        FileLog.e(t);
-                    }
-
-                    // If WS already injected this identity/seq, do not post another bubble.
-                    boolean alreadyPresent = isMessageKnown(dialogId, seq, gotClient, serverMsgID);
-                    if (seq > 0) {
-                        noteMessageKeys(dialogId, seq, gotClient, serverMsgID);
-                        Long prevMax = knownMaxSeq.get(dialogId);
-                        knownMaxSeq.put(dialogId, Math.max(seq, prevMax != null ? prevMax : 0));
-                    }
-                    try {
-                        OpenIMImClient.ChatMessage cm = new OpenIMImClient.ChatMessage();
-                        cm.sendID = me;
-                        cm.recvID = peer;
-                        cm.clientMsgID = gotClient;
-                        cm.serverMsgID = serverMsgID;
-                        cm.text = textMsg;
-                        cm.sendTime = sendTime;
-                        cm.contentType = OpenIMProtoLite.CONTENT_TEXT;
-                        cm.seq = seq;
-                        ArrayList<OpenIMImClient.ChatMessage> one = new ArrayList<>();
-                        one.add(cm);
-                        KgramMessageCache.mergeAndSave(org.telegram.messenger.ApplicationLoader.applicationContext,
-                                OpenIMImClient.singleConversationID(me, peer), one);
-                    } catch (Throwable ignore) {
-                    }
-
-                    // Outbox checkmarks only follow real peer hasReadSeq receipts.
-                    Integer applied = peerHasReadApplied.get(dialogId);
-                    int keepOut = applied != null ? applied : 0;
-                    mc.dialogs_read_outbox_max.put(dialogId, keepOut);
-
-                    if (alreadyPresent) {
-                        // WS/history already owns the canonical bubble — remove orphan optimistic only.
-                        Integer still = pendingClientLocalId.get(gotClient);
-                        if (still == null && clientMsgID != null && !clientMsgID.equals(gotClient)) {
-                            still = pendingClientLocalId.get(clientMsgID);
-                        }
-                        if (still != null) {
-                            dropPendingLocal(account, still, gotClient);
-                        }
-                        clearPendingMaps(localId, clientMsgID);
-                        clearPendingMaps(localId, gotClient);
-                        dlog("kgram send skip re-post alreadyPresent seq=" + seq + " client=" + gotClient);
-                        ArrayList<MessageObject> cur = mc.dialogMessage.get(dialogId);
-                        if (cur != null && !cur.isEmpty()) {
-                            bumpDialogPreview(account, dialogId, cur.get(0), seq);
-                        }
-                        return;
-                    }
-
-                    if (seq <= 0) {
-                        // No server seq yet — keep the same bubble; mark sent; WS will promote by clientMsgID.
-                        pendingLocalClientMsg.put(localId, gotClient);
-                        pendingClientLocalId.put(gotClient, localId);
-                        if (clientMsgID != null && !clientMsgID.equals(gotClient)) {
-                            pendingClientLocalId.remove(clientMsgID);
-                        }
-                        local.send_state = MessageObject.MESSAGE_SEND_STATE_SENT;
-                        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.messageReceivedByAck, localId);
-                        dlog("kgram send waiting for seq client=" + gotClient);
-                        bumpDialogPreview(account, dialogId, new MessageObject(account, local, true, false), 0);
-                        return;
-                    }
-
-                    int serverId = (int) Math.min(seq, Integer.MAX_VALUE);
-                    TLRPC.TL_message sent = buildMessage(me, peer, textMsg, sendTime, serverId, true, false, true);
-                    sent.send_state = MessageObject.MESSAGE_SEND_STATE_SENT;
-                    sent.unread = serverId > keepOut;
-                    TLRPC.Dialog d = mc.dialogs_dict.get(dialogId);
-                    if (d != null) {
-                        d.read_outbox_max_id = keepOut;
-                        d.last_message_date = sent.date;
-                    }
-                    // In-place localId → serverId (no messagesDeleted + didReceiveNewMessages double pop).
-                    promotePendingToServer(account, dialogId, localId, gotClient, sent, serverId);
-                    if (clientMsgID != null && !clientMsgID.equals(gotClient)) {
-                        clearPendingMaps(localId, clientMsgID);
-                    }
-                    bumpDialogPreview(account, dialogId, new MessageObject(account, sent, true, false), seq);
-                }));
+            doSend.run();
         });
         return true;
+    }
+
+
+    private static void handleSendTextResult(int account, Context ctx, String me, String peer, String groupID,
+                                             long dialogId, boolean isGroup, int localId, String clientMsgID,
+                                             String textMsg, TLRPC.TL_message local,
+                                             OpenIMImClient.ApiResult<org.json.JSONObject> result) {
+        MessagesController mc = MessagesController.getInstance(account);
+        if (result == null || !result.ok()) {
+            clearPendingMaps(localId, clientMsgID);
+            int err = result != null ? result.errCode : -1;
+            FileLog.e("kgram send fail " + err + " " + (result != null ? result.errMsg : "null")
+                    + " " + (result != null ? result.errDlt : "")
+                    + " " + KgramSendPolicy.describeSendFailure(err));
+            local.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+            NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.messageSendError, localId);
+            if (err == KgramSendPolicy.ERR_NOT_PEERS_FRIEND) {
+                try {
+                    Toast.makeText(ctx, KgramSendPolicy.notFriendUserMessage(false), Toast.LENGTH_LONG).show();
+                } catch (Throwable ignore) {
+                }
+            }
+            return;
+        }
+        String gotClient = clientMsgID;
+        String serverMsgID = null;
+        long seq = 0;
+        long sendTime = System.currentTimeMillis();
+        try {
+            if (result.data != null) {
+                org.json.JSONObject sendRes = result.data.optJSONObject("sendMsg");
+                if (sendRes == null) {
+                    sendRes = result.data;
+                }
+                String c = sendRes.optString("clientMsgID", "");
+                if (c.length() == 0) {
+                    c = result.data.optString("clientMsgID", "");
+                }
+                if (c.length() > 0) {
+                    gotClient = c;
+                }
+                serverMsgID = sendRes.optString("serverMsgID", null);
+                if (serverMsgID == null || serverMsgID.length() == 0) {
+                    serverMsgID = result.data.optString("serverMsgID", null);
+                }
+                long st = sendRes.optLong("sendTime", 0);
+                if (st <= 0) {
+                    st = result.data.optLong("sendTime", 0);
+                }
+                if (st > 0) {
+                    sendTime = st;
+                }
+                seq = sendRes.optLong("seq", 0);
+            }
+        } catch (Throwable ignore) {
+        }
+        boolean alreadyPresent = isMessageKnown(dialogId, seq, gotClient, serverMsgID);
+        if (!alreadyPresent) {
+            noteMessageKeys(dialogId, seq, gotClient, serverMsgID);
+            if (seq > 0) {
+                Long prevMax = knownMaxSeq.get(dialogId);
+                knownMaxSeq.put(dialogId, Math.max(seq, prevMax != null ? prevMax : 0));
+            }
+        }
+        int serverId = seq > 0 ? (int) Math.min(seq, Integer.MAX_VALUE) : localId;
+        TLRPC.TL_message sent = isGroup
+                ? buildGroupMessage(me, groupID, dialogId, me, textMsg, sendTime, serverId, true, false, true)
+                : buildMessage(me, peer, textMsg, sendTime, serverId, true, false, true);
+        Integer applied = peerHasReadApplied.get(dialogId);
+        int keepOut = applied != null ? applied : 0;
+        mc.dialogs_read_outbox_max.put(dialogId, keepOut);
+        if (alreadyPresent) {
+            // WS may have arrived first.
+            clearPendingMaps(localId, clientMsgID);
+            ArrayList<MessageObject> cur = mc.dialogMessage.get(dialogId);
+            if (cur != null && !cur.isEmpty()) {
+                bumpDialogPreview(account, dialogId, cur.get(0), seq);
+            } else {
+                bumpDialogPreview(account, dialogId, new MessageObject(account, local, true, false), 0);
+            }
+        } else {
+            promotePendingToServer(account, dialogId, localId, gotClient, sent, serverId);
+            bumpDialogPreview(account, dialogId, new MessageObject(account, sent, true, false), seq);
+        }
+        TLRPC.Dialog d = mc.dialogs_dict.get(dialogId);
+        if (d != null && seq > 0) {
+            d.top_message = (int) Math.min(seq, Integer.MAX_VALUE);
+            d.last_message_date = (int) (sendTime / 1000L);
+        }
+        FileLog.d("kgram send ok dialog=" + dialogId + " group=" + isGroup + " client=" + gotClient + " seq=" + seq);
     }
 
     /**
@@ -1083,10 +1270,16 @@ public final class KgramTgBridge {
 
     /** Mark our own conversation cursor as read on OpenIM (fires receipt to peer). */
     public static void markConversationReadOpenIM(String me, String peer, long hasReadSeq, String token) {
-        if (me == null || peer == null || hasReadSeq <= 0) {
+        markConversationReadOpenIM(me, peer, hasReadSeq, token, false);
+    }
+
+    public static void markConversationReadOpenIM(String me, String targetId, long hasReadSeq, String token, boolean group) {
+        if (me == null || targetId == null || hasReadSeq <= 0) {
             return;
         }
-        String convID = OpenIMImClient.singleConversationID(me, peer);
+        String convID = group
+                ? OpenIMProtoLite.groupConversationID(targetId)
+                : OpenIMImClient.singleConversationID(me, targetId);
         OpenIMImClient.markConversationAsReadAsync(me, convID, hasReadSeq, token, res -> {
             if (res == null || !res.ok()) {
                 FileLog.e("kgram mark read fail " + (res == null ? "null" : res.errCode + "/" + res.errMsg + "/" + res.errDlt));
@@ -1099,11 +1292,12 @@ public final class KgramTgBridge {
     /** Called from MessagesController.markDialogAsRead / completeReadTask. */
     public static boolean markDialogAsReadOpenIM(final int account, final long dialogId, final int maxId) {
         Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
-        if (!enabled(ctx) || dialogId <= 0 || maxId <= 0) {
+        if (!enabled(ctx) || dialogId == 0 || maxId <= 0) {
             return false;
         }
+        final boolean isGroup = dialogId < 0;
         final String me = KgramSession.userID(ctx);
-        final String peer = openImId(dialogId);
+        final String peer = isGroup ? KgramGroupIds.groupIdForDialog(ctx, dialogId) : openImId(dialogId);
         final String token = KgramSession.imToken(ctx);
         MessagesController mc = MessagesController.getInstance(account);
         mc.dialogs_read_inbox_max.put(dialogId, Math.max(maxId, mc.dialogs_read_inbox_max.containsKey(dialogId) ? mc.dialogs_read_inbox_max.get(dialogId) : 0));
@@ -1112,7 +1306,7 @@ public final class KgramTgBridge {
             d.read_inbox_max_id = Math.max(d.read_inbox_max_id, maxId);
             d.unread_count = 0;
         }
-        markConversationReadOpenIM(me, peer, maxId, token);
+        markConversationReadOpenIM(me, peer, maxId, token, isGroup);
         // Do NOT set watchedDialogs here — ChatActivity onPause calls markDialogAsReadNow
         // which would re-arm watch=true after Home and suppress system notifications.
         ensureWebSocket();
@@ -1120,7 +1314,7 @@ public final class KgramTgBridge {
     }
 
     public static void watchDialogForReadReceipts(long dialogId, boolean watch) {
-        if (dialogId <= 0) {
+        if (dialogId == 0) {
             return;
         }
         final int account = UserConfig.selectedAccount;
@@ -1298,22 +1492,20 @@ public final class KgramTgBridge {
                 }
             }
             final HashMap<String, ArrayList<OpenIMImClient.ChatMessage>> byPeer = new HashMap<>();
+            final HashMap<String, ArrayList<OpenIMImClient.ChatMessage>> byGroup = new HashMap<>();
             if (push.messages != null && !push.messages.isEmpty()) {
                 for (OpenIMProtoLite.PushMsg pm : push.messages) {
                     if (pm == null) continue;
-                    String peer = null;
-                    if (pm.conversationID != null && pm.conversationID.startsWith("si_")) {
-                        peer = OpenIMProtoLite.peerFromConversationID(pm.conversationID, me);
+                    String groupID = null;
+                    if (pm.groupID != null && pm.groupID.length() > 0) {
+                        groupID = pm.groupID;
+                    } else if (pm.conversationID != null) {
+                        groupID = OpenIMProtoLite.groupIDFromConversationID(pm.conversationID);
                     }
-                    if (peer == null) {
-                        if (me.equals(pm.sendID)) {
-                            peer = pm.recvID;
-                        } else if (me.equals(pm.recvID)) {
-                            peer = pm.sendID;
-                        }
-                    }
-                    if (peer == null || peer.length() == 0) {
-                        continue;
+                    if ((groupID == null || groupID.length() == 0)
+                            && (pm.sessionType == OpenIMProtoLite.SESSION_GROUP
+                            || pm.sessionType == OpenIMProtoLite.SESSION_WRITE_GROUP)) {
+                        groupID = pm.recvID; // rare fallback
                     }
                     OpenIMImClient.ChatMessage cm = new OpenIMImClient.ChatMessage();
                     cm.sendID = pm.sendID;
@@ -1328,6 +1520,40 @@ public final class KgramTgBridge {
                     if (cm.text == null) {
                         cm.text = "";
                     }
+                    // LiveKit 1:1 invite: alert callee; rewrite bubble text.
+                    if (KgramLiveKitPolicy.isInviteText(cm.text) && pm.sendID != null && !pm.sendID.equals(me)) {
+                        KgramLiveKitPolicy.Invite inv = KgramLiveKitPolicy.parseInvite(cm.text);
+                        if (inv.ok) {
+                            KgramLiveKitCalls.onInviteReceived(ctx, pm.sendID, inv.room, inv.video);
+                        }
+                        cm.text = KgramLiveKitPolicy.displayInviteText(inv.video);
+                    } else if (KgramLiveKitPolicy.isInviteText(cm.text)) {
+                        KgramLiveKitPolicy.Invite inv = KgramLiveKitPolicy.parseInvite(cm.text);
+                        cm.text = KgramLiveKitPolicy.displayInviteText(inv.video);
+                    }
+                    if (groupID != null && groupID.length() > 0) {
+                        ArrayList<OpenIMImClient.ChatMessage> list = byGroup.get(groupID);
+                        if (list == null) {
+                            list = new ArrayList<>();
+                            byGroup.put(groupID, list);
+                        }
+                        list.add(cm);
+                        continue;
+                    }
+                    String peer = null;
+                    if (pm.conversationID != null && pm.conversationID.startsWith("si_")) {
+                        peer = OpenIMProtoLite.peerFromConversationID(pm.conversationID, me);
+                    }
+                    if (peer == null) {
+                        if (me.equals(pm.sendID)) {
+                            peer = pm.recvID;
+                        } else if (me.equals(pm.recvID)) {
+                            peer = pm.sendID;
+                        }
+                    }
+                    if (peer == null || peer.length() == 0) {
+                        continue;
+                    }
                     ArrayList<OpenIMImClient.ChatMessage> list = byPeer.get(peer);
                     if (list == null) {
                         list = new ArrayList<>();
@@ -1336,14 +1562,13 @@ public final class KgramTgBridge {
                     list.add(cm);
                 }
             }
-            if (receiptBatch.isEmpty() && byPeer.isEmpty()) {
+            if (receiptBatch.isEmpty() && byPeer.isEmpty() && byGroup.isEmpty()) {
                 return;
             }
             AndroidUtilities.runOnUIThread(() -> {
                 try {
                     for (long[] pair : receiptBatch) {
                         applyPeerOutboxRead(account, pair[0], (int) pair[1]);
-                        // Belt-and-suspenders: confirm cursor from server (no polling loop).
                         refreshPeerOutboxFromServer(account, pair[0]);
                     }
                     for (Map.Entry<String, ArrayList<OpenIMImClient.ChatMessage>> e : byPeer.entrySet()) {
@@ -1352,6 +1577,14 @@ public final class KgramTgBridge {
                         OpenIMImClient.ApiResult<List<OpenIMImClient.ChatMessage>> fake =
                                 new OpenIMImClient.ApiResult<>(0, "", "", e.getValue(), null);
                         injectNewMessages(account, me, peer, did, fake);
+                    }
+                    Context appCtx = org.telegram.messenger.ApplicationLoader.applicationContext;
+                    for (Map.Entry<String, ArrayList<OpenIMImClient.ChatMessage>> e : byGroup.entrySet()) {
+                        String gid = e.getKey();
+                        long did = KgramGroupIds.dialogIdForGroup(appCtx, gid);
+                        OpenIMImClient.ApiResult<List<OpenIMImClient.ChatMessage>> fake =
+                                new OpenIMImClient.ApiResult<>(0, "", "", e.getValue(), null);
+                        injectNewMessages(account, me, gid, did, fake);
                     }
                 } catch (Throwable t) {
                     FileLog.e(t);
@@ -1413,7 +1646,9 @@ public final class KgramTgBridge {
                         int id = (int) Math.min(seq, Integer.MAX_VALUE);
                         boolean out = me.equals(m.sendID);
                         boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHas);
-                        TLRPC.TL_message msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
+                        TLRPC.TL_message msg = dialogId < 0
+                    ? buildGroupMessage(me, peer, dialogId, m.sendID, m.text, m.sendTime, id, out, false, outUnread)
+                    : buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
                         promotePendingToServer(account, dialogId, loc, clientId, msg, id);
                     } else {
                         dropPendingLocal(account, loc, clientId);
@@ -1428,7 +1663,9 @@ public final class KgramTgBridge {
                 int id = (int) Math.min(seq, Integer.MAX_VALUE);
                 boolean out = me.equals(m.sendID);
                 boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHas);
-                TLRPC.TL_message msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
+                TLRPC.TL_message msg = dialogId < 0
+                    ? buildGroupMessage(me, peer, dialogId, m.sendID, m.text, m.sendTime, id, out, false, outUnread)
+                    : buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
                 promotePendingToServer(account, dialogId, loc, clientId, msg, id);
                 if (seq > newMax) {
                     newMax = seq;
@@ -1453,7 +1690,9 @@ public final class KgramTgBridge {
             int id = seq > 0 ? (int) Math.min(seq, Integer.MAX_VALUE) : localMsgId.getAndDecrement();
             boolean out = me.equals(m.sendID);
             boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHas);
-            TLRPC.TL_message msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
+            TLRPC.TL_message msg = dialogId < 0
+                    ? buildGroupMessage(me, peer, dialogId, m.sendID, m.text, m.sendTime, id, out, false, outUnread)
+                    : buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
             MessageObject mo = new MessageObject(account, msg, true, false);
             fresh.add(mo);
             if (seq > newMax) {
@@ -1465,8 +1704,11 @@ public final class KgramTgBridge {
         }
         // Keep disk cache warm even when UI already had the rows (deduped).
         try {
+            String cacheConv = dialogId < 0
+                    ? OpenIMProtoLite.groupConversationID(peer)
+                    : OpenIMImClient.singleConversationID(me, peer);
             KgramMessageCache.mergeAndSave(org.telegram.messenger.ApplicationLoader.applicationContext,
-                    OpenIMImClient.singleConversationID(me, peer), sorted);
+                    cacheConv, sorted);
         } catch (Throwable ignore) {
         }
         if (fresh.isEmpty()) {
@@ -1493,18 +1735,29 @@ public final class KgramTgBridge {
                 d.read_inbox_max_id = Math.max(d.read_inbox_max_id, (int) Math.min(newMax, Integer.MAX_VALUE));
                 mc.dialogs_read_inbox_max.put(dialogId, d.read_inbox_max_id);
                 // Mark OpenIM read while chat is open.
-                markConversationReadOpenIM(me, peer, newMax, KgramSession.imToken(org.telegram.messenger.ApplicationLoader.applicationContext));
+                markConversationReadOpenIM(me, peer, newMax, KgramSession.imToken(org.telegram.messenger.ApplicationLoader.applicationContext), dialogId < 0);
             } else if (incomingNew > 0) {
                 d.unread_count = Math.max(0, d.unread_count) + incomingNew;
             }
         } else {
-            // New peer: insert without full-list rebuild (kgramReplaceAllDialogs is janky).
-            TLRPC.TL_user user = toUser(peer, peer, null);
-            mc.putUser(user, false);
+            // New peer/group: insert without full-list rebuild (kgramReplaceAllDialogs is janky).
+            Context appCtx = org.telegram.messenger.ApplicationLoader.applicationContext;
+            if (dialogId < 0) {
+                TLRPC.TL_chat chat = toGroupChat(appCtx, peer, peer);
+                mc.putChat(chat, false);
+            } else {
+                TLRPC.TL_user user = toUser(peer, peer, null);
+                mc.putUser(user, false);
+            }
             TLRPC.TL_dialog dialog = new TLRPC.TL_dialog();
             dialog.id = dialogId;
-            dialog.peer = new TLRPC.TL_peerUser();
-            dialog.peer.user_id = dialogId;
+            if (dialogId < 0) {
+                dialog.peer = new TLRPC.TL_peerChat();
+                dialog.peer.chat_id = -dialogId;
+            } else {
+                dialog.peer = new TLRPC.TL_peerUser();
+                dialog.peer.user_id = dialogId;
+            }
             dialog.top_message = (int) Math.min(newMax, Integer.MAX_VALUE);
             dialog.last_message_date = lastMo.messageOwner.date;
             dialog.unread_count = lastMo.isOut() ? 0 : fresh.size();

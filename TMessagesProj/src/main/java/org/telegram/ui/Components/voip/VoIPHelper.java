@@ -39,6 +39,8 @@ import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.voip.Instance;
 import org.telegram.messenger.voip.VoIPService;
+import org.telegram.messenger.kgram.KgramLiveKitCalls;
+import org.telegram.messenger.kgram.KgramTgBridge;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.SerializedData;
 import org.telegram.tgnet.TLRPC;
@@ -77,6 +79,15 @@ public class VoIPHelper {
 	public static void startCall(TLRPC.User user, boolean videoCall, boolean canVideoCall, final Activity activity, TLRPC.UserFull userFull, AccountInstance accountInstance) {
 		if (accountInstance == null ? MessagesController.getInstance(UserConfig.selectedAccount).isFrozen() : accountInstance.getMessagesController().isFrozen()) {
 			AccountFrozenAlert.show(accountInstance == null ? UserConfig.selectedAccount : accountInstance.getCurrentAccount());
+			return;
+		}
+		// kgram OpenIM: never fall through to Telegram MTProto VoIP.
+		if (KgramLiveKitCalls.shouldHandleOpenImCalls()) {
+			if (activity == null || user == null) {
+				return;
+			}
+			String peer = KgramTgBridge.openImId(user.id);
+			KgramLiveKitCalls.startOutgoing1v1(activity, peer, videoCall);
 			return;
 		}
 		if (userFull != null && userFull.phone_calls_private) {
@@ -128,6 +139,10 @@ public class VoIPHelper {
 
 	public static void startCall(TLRPC.Chat chat, TLRPC.InputPeer peer, String hash, boolean createCall, Boolean checkJoiner, Activity activity, BaseFragment fragment, AccountInstance accountInstance) {
 		if (activity == null) {
+			return;
+		}
+		if (KgramLiveKitCalls.shouldHandleOpenImCalls()) {
+			KgramLiveKitCalls.notifyGroupCallNotReady(activity);
 			return;
 		}
 		if (ConnectionsManager.getInstance(UserConfig.selectedAccount).getConnectionState() != ConnectionsManager.ConnectionStateConnected) {
@@ -251,6 +266,10 @@ public class VoIPHelper {
 		joinConference(activity, account, inputGroupCall, videoCall, preloadedCall, null);
 	}
 	public static void joinConference(Activity activity, int account, TLRPC.InputGroupCall inputGroupCall, boolean videoCall, TLRPC.GroupCall preloadedCall, HashSet<Long> inviteUsers) {
+		if (KgramLiveKitCalls.shouldHandleOpenImCalls()) {
+			KgramLiveKitCalls.notifyGroupCallNotReady(activity);
+			return;
+		}
 		if (activity == null) {
 			return;
 		}
