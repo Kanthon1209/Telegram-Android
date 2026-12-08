@@ -4439,7 +4439,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public void sendMessage(SendMessageParams sendMessageParams) {
-        // kgram: route plain text to OpenIM for activated OpenIM sessions
+        // kgram: route plain text / picture to OpenIM for activated OpenIM sessions
         if (org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH
                 && org.telegram.messenger.kgram.KgramTgBridge.sendTextOpenIM(currentAccount, sendMessageParams)) {
             return;

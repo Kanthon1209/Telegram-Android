@@ -128,6 +128,12 @@ public final class OpenIMImClient {
         public long sendTime;
         public int contentType;
         public long seq;
+        /** OpenIM picture URL (contentType=102); null for text. */
+        public String pictureUrl;
+        public int pictureWidth;
+        public int pictureHeight;
+        /** Raw PictureElem / content JSON when non-text. */
+        public String contentJson;
     }
 
     /** pull_msg_by_seq window + pagination metadata (skip non-text holes). */
@@ -326,7 +332,17 @@ public final class OpenIMImClient {
         if (c == null || lm == null) {
             return;
         }
-        c.latestMsgContent = extractText(lm);
+        int ct = lm.optInt("contentType", OpenIMProtoLite.CONTENT_TEXT);
+        if (KgramMediaPolicy.isPicture(ct)) {
+            c.latestMsgContent = KgramMediaPolicy.PICTURE_PLACEHOLDER;
+        } else {
+            String extracted = extractText(lm);
+            if (KgramMediaPolicy.looksLikePictureJson(extracted)) {
+                c.latestMsgContent = KgramMediaPolicy.PICTURE_PLACEHOLDER;
+            } else {
+                c.latestMsgContent = extracted;
+            }
+        }
         if (c.latestMsgSendTime <= 0) {
             c.latestMsgSendTime = lm.optLong("sendTime");
         }
@@ -594,7 +610,7 @@ public final class OpenIMImClient {
         final int maxWindows = Math.max(KgramHistoryPolicy.MAX_EMPTY_SKIP_PAGES * 4, 32);
         for (int win = 0; win < maxWindows && out.messages.size() < lim && endSeq >= 1; win++) {
             long begin = Math.max(1, endSeq - lim + 1);
-            ApiResult<HistoryPage> one = pullHistoryRange(sendID, recvID, imToken, begin, endSeq, maxSeq);
+            ApiResult<HistoryPage> one = pullHistoryRangeForConversation(convID, imToken, begin, endSeq, maxSeq);
             if (one.raw != null) {
                 lastRaw = one.raw;
             }
@@ -644,7 +660,7 @@ public final class OpenIMImClient {
                 break;
             }
             long begin2 = Math.max(1, endSeq2 - lim + 1);
-            ApiResult<HistoryPage> one = pullHistoryRange(sendID, recvID, imToken, begin2, endSeq2, maxSeq);
+            ApiResult<HistoryPage> one = pullHistoryRangeForConversation(convID, imToken, begin2, endSeq2, maxSeq);
             if (one.raw != null) {
                 lastRaw = one.raw;
             }
@@ -684,11 +700,12 @@ public final class OpenIMImClient {
 
     public static ApiResult<HistoryPage> pullHistoryRange(String sendID, String recvID, String imToken,
                                                           long begin, long end) throws Exception {
-        return pullHistoryRange(sendID, recvID, imToken, begin, end, 0L);
+        return pullHistoryRangeForConversation(singleConversationID(sendID, recvID), imToken, begin, end, 0L);
     }
 
-    private static ApiResult<HistoryPage> pullHistoryRange(String sendID, String recvID, String imToken,
-                                                           long begin, long end, long knownMaxSeq) throws Exception {
+    private static ApiResult<HistoryPage> pullHistoryRangeForConversation(String convID, String imToken,
+                                                                          long begin, long end,
+                                                                          long knownMaxSeq) throws Exception {
         HistoryPage page = new HistoryPage();
         page.begin = begin;
         page.end = end;
@@ -697,7 +714,9 @@ public final class OpenIMImClient {
             page.serverIsEnd = begin <= 1;
             return new ApiResult<>(0, "", "", page, null);
         }
-        String convID = singleConversationID(sendID, recvID);
+        if (convID == null || convID.length() == 0) {
+            return new ApiResult<>(1001, "conversationID required", "", page, null);
+        }
         long b = Math.max(1, begin);
         long e = end;
         int num = (int) Math.min(KgramHistoryPolicy.MAX_PULL_NUM, Math.max(1, e - b + 1));
@@ -737,8 +756,10 @@ public final class OpenIMImClient {
                         for (int i = 0; i < arr.length(); i++) {
                             JSONObject o = arr.getJSONObject(i);
                             int contentType = o.optInt("contentType");
-                            if (contentType != 101) {
-                                continue; // text-only UI; searchHistory walks older windows across holes
+                            boolean picture = KgramMediaPolicy.isPicture(contentType);
+                            if (contentType != OpenIMProtoLite.CONTENT_TEXT && !picture) {
+                                // Keep skipping other non-text for now (voice/video/file…); holes still page.
+                                continue;
                             }
                             ChatMessage m = new ChatMessage();
                             m.clientMsgID = o.optString("clientMsgID");
@@ -754,7 +775,27 @@ public final class OpenIMImClient {
                             }
                             m.contentType = contentType;
                             m.seq = o.optLong("seq");
-                            m.text = extractPullContent(o.opt("content"));
+                            if (picture) {
+                                String rawContent = extractPullRawContent(o.opt("content"));
+                                m.contentJson = rawContent;
+                                KgramMediaPolicy.Picture pic = KgramMediaPolicy.parsePicture(rawContent);
+                                if (!pic.ok() && KgramMediaPolicy.looksLikePictureJson(rawContent) == false) {
+                                    // content may already be plain URL
+                                    if (rawContent != null && (rawContent.startsWith("http://") || rawContent.startsWith("https://"))) {
+                                        pic.url = rawContent;
+                                    }
+                                }
+                                m.pictureUrl = pic.bestUrl();
+                                m.pictureWidth = pic.width;
+                                m.pictureHeight = pic.height;
+                                m.text = KgramMediaPolicy.PICTURE_PLACEHOLDER;
+                                if (m.pictureUrl == null || m.pictureUrl.length() == 0) {
+                                    // No usable URL — still keep placeholder so seq is not a hole.
+                                    m.text = KgramMediaPolicy.PICTURE_PLACEHOLDER;
+                                }
+                            } else {
+                                m.text = extractPullContent(o.opt("content"));
+                            }
                             page.messages.add(m);
                             if (m.seq > heldMax) heldMax = m.seq;
                             if (m.seq > 0 && m.seq < heldMin) heldMin = m.seq;
@@ -789,6 +830,27 @@ public final class OpenIMImClient {
             return json;
         } catch (Exception ignore) {
             return extractContentField(content);
+        }
+    }
+
+    /** Decode pull content to raw JSON/string without preferring TextElem.content. */
+    private static String extractPullRawContent(Object content) {
+        if (content == null || content == JSONObject.NULL) {
+            return "";
+        }
+        if (content instanceof JSONObject) {
+            return content.toString();
+        }
+        String s = String.valueOf(content);
+        try {
+            byte[] decoded = Base64.decode(s, Base64.DEFAULT);
+            String json = new String(decoded, StandardCharsets.UTF_8);
+            if (json.startsWith("{") || json.startsWith("http")) {
+                return json;
+            }
+            return json;
+        } catch (Exception ignore) {
+            return s;
         }
     }
 
@@ -899,6 +961,101 @@ public final class OpenIMImClient {
         } catch (Exception ignore) {
         }
         return new ApiResult<>(sr.errCode, sr.errMsg, "", data, data.toString());
+    }
+
+    public static void sendPictureAsync(String imToken, String sendID, String recvID, String groupID,
+                                        String senderNickname, String pictureContentJson,
+                                        String clientMsgID, Callback<JSONObject> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(sendPicture(imToken, sendID, recvID, groupID, senderNickname, pictureContentJson, clientMsgID));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
+            }
+        });
+    }
+
+    /**
+     * Send picture MsgData via official OpenIM WSS uplink (reqIdentifier=1003, contentType=102).
+     * Does not call admin send_msg. Group when groupID non-empty (sessionType=3).
+     */
+    public static ApiResult<JSONObject> sendPicture(String imToken, String sendID, String recvID, String groupID,
+                                                    String senderNickname, String pictureContentJson,
+                                                    String clientMsgID) throws Exception {
+        if (clientMsgID == null || clientMsgID.length() == 0) {
+            clientMsgID = UUID.randomUUID().toString();
+        }
+        if (sendID == null || sendID.length() == 0) {
+            return new ApiResult<>(-1, "sendID required", "", null, null);
+        }
+        boolean group = groupID != null && groupID.length() > 0;
+        if (!group && (recvID == null || recvID.length() == 0)) {
+            return new ApiResult<>(1001, "recvID required", "", null, null);
+        }
+        if (pictureContentJson == null || pictureContentJson.length() == 0) {
+            return new ApiResult<>(1001, "picture content required", "", null, null);
+        }
+        OpenIMWebSocket ws = OpenIMWebSocket.getInstance();
+        restartWebSocketIfUserMismatch(ws, sendID);
+        if (!ws.isConnected()) {
+            ws.start(sendID, imToken);
+            for (int i = 0; i < 50 && !ws.isConnected(); i++) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        OpenIMWebSocket.SendResult sr = group
+                ? ws.sendGroupPictureMessage(groupID, senderNickname, pictureContentJson, clientMsgID)
+                : ws.sendPictureMessage(recvID, senderNickname, pictureContentJson, clientMsgID);
+        JSONObject data = sr.data != null ? sr.data : new JSONObject();
+        try {
+            if (!data.has("clientMsgID") || data.optString("clientMsgID").length() == 0) {
+                data.put("clientMsgID", clientMsgID);
+            }
+        } catch (Exception ignore) {
+        }
+        return new ApiResult<>(sr.errCode, sr.errMsg, "", data, data.toString());
+    }
+
+    /**
+     * Upload an image file to OpenIM object storage (MinIO via /object/*). Returns public URL.
+     */
+    public static ApiResult<String> uploadImage(File file, String objectName, String imToken) throws Exception {
+        if (file == null || !file.exists() || file.length() <= 0) {
+            return new ApiResult<>(-1, "missing file", "", null, null);
+        }
+        String name = objectName;
+        if (name == null || name.length() == 0) {
+            name = "chat/img_" + System.currentTimeMillis() + ".jpg";
+        }
+        String contentType = "image/jpeg";
+        String lower = file.getName() != null ? file.getName().toLowerCase() : "";
+        if (lower.endsWith(".png")) contentType = "image/png";
+        else if (lower.endsWith(".webp")) contentType = "image/webp";
+        else if (lower.endsWith(".gif")) contentType = "image/gif";
+        ApiResult<String> form = uploadViaFormData(file, name, contentType, imToken);
+        if (form.ok() && form.data != null && form.data.length() > 0) {
+            return form;
+        }
+        ApiResult<String> multi = uploadViaMultipart(file, name, contentType, imToken);
+        if (multi.ok()) {
+            return multi;
+        }
+        return form.errCode != 0 ? form : multi;
+    }
+
+    public static void uploadImageAsync(File file, String objectName, String imToken, Callback<String> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(uploadImage(file, objectName, imToken));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
+            }
+        });
     }
 
     /**
@@ -1220,20 +1377,8 @@ public final class OpenIMImClient {
      * Falls back to single-part multipart if form-data is unavailable.
      */
     public static ApiResult<String> uploadAvatar(File file, String userID, String imToken) throws Exception {
-        if (file == null || !file.exists() || file.length() <= 0) {
-            return new ApiResult<>(-1, "missing file", "", null, null);
-        }
         String name = (userID != null ? userID : "user") + "/avatar_" + System.currentTimeMillis() + ".jpg";
-        String contentType = "image/jpeg";
-        ApiResult<String> form = uploadViaFormData(file, name, contentType, imToken);
-        if (form.ok() && form.data != null && form.data.length() > 0) {
-            return form;
-        }
-        ApiResult<String> multi = uploadViaMultipart(file, name, contentType, imToken);
-        if (multi.ok()) {
-            return multi;
-        }
-        return form.errCode != 0 ? form : multi;
+        return uploadImage(file, name, imToken);
     }
 
     private static ApiResult<String> uploadViaFormData(File file, String name, String contentType, String imToken) throws Exception {

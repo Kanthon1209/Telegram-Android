@@ -14,6 +14,7 @@ public final class OpenIMProtoLite {
     private OpenIMProtoLite() {}
 
     public static final int CONTENT_TEXT = 101;
+    public static final int CONTENT_PICTURE = 102;
     public static final int CONTENT_HAS_READ_RECEIPT = 2200;
 
     public static final class PushMsg {
@@ -121,6 +122,12 @@ public final class OpenIMProtoLite {
                     if (rr != null) {
                         out.receipts.add(rr);
                     }
+                } else if (msg.contentType == CONTENT_PICTURE
+                        || KgramMediaPolicy.looksLikePictureJson(msg.content)) {
+                    if (msg.contentType == 0) {
+                        msg.contentType = CONTENT_PICTURE;
+                    }
+                    out.messages.add(msg);
                 } else if (msg.contentType == CONTENT_TEXT || (msg.content != null && msg.content.contains("\"content\""))) {
                     if (msg.contentType == 0) {
                         msg.contentType = CONTENT_TEXT;
@@ -128,10 +135,16 @@ public final class OpenIMProtoLite {
                     out.messages.add(msg);
                 } else if (!notification && msg.seq > 0) {
                     // Still surface unknown chat payloads with seq as text if content parses.
-                    String text = extractText(msg.content);
-                    if (text != null) {
-                        msg.contentType = CONTENT_TEXT;
+                    // Do not coerce picture JSON into text.
+                    if (KgramMediaPolicy.looksLikePictureJson(msg.content)) {
+                        msg.contentType = CONTENT_PICTURE;
                         out.messages.add(msg);
+                    } else {
+                        String text = extractText(msg.content);
+                        if (text != null) {
+                            msg.contentType = CONTENT_TEXT;
+                            out.messages.add(msg);
+                        }
                     }
                 }
             } else {
@@ -431,6 +444,50 @@ public final class OpenIMProtoLite {
         w.writeInt64(16, now);
         w.writeInt32(17, STATUS_SENDING);
         return w.toByteArray();
+    }
+
+    /**
+     * Encode a picture {@code sdkws.MsgData} (contentType=102) for WSSendMsg.
+     * {@code pictureContentJson} is OpenIM PictureElem JSON.
+     */
+    public static byte[] encodePictureMsgData(String sendID, String recvID, String groupID,
+                                              String clientMsgID, String senderNickname,
+                                              int senderPlatformID, int sessionType,
+                                              String pictureContentJson) {
+        if (sendID == null) sendID = "";
+        if (recvID == null) recvID = "";
+        if (groupID == null) groupID = "";
+        if (clientMsgID == null) clientMsgID = "";
+        if (senderNickname == null) senderNickname = "";
+        if (pictureContentJson == null) pictureContentJson = "{}";
+        if (sessionType <= 0) sessionType = SESSION_SINGLE;
+        long now = System.currentTimeMillis();
+        Writer w = new Writer(512);
+        w.writeString(1, sendID);
+        if (recvID.length() > 0) {
+            w.writeString(2, recvID);
+        }
+        if (groupID.length() > 0) {
+            w.writeString(3, groupID);
+        }
+        w.writeString(4, clientMsgID);
+        w.writeInt32(6, senderPlatformID);
+        w.writeString(7, senderNickname);
+        w.writeInt32(9, sessionType);
+        w.writeInt32(10, MSG_FROM_USER);
+        w.writeInt32(11, CONTENT_PICTURE);
+        w.writeBytes(12, pictureContentJson.getBytes(StandardCharsets.UTF_8));
+        w.writeInt64(15, now);
+        w.writeInt64(16, now);
+        w.writeInt32(17, STATUS_SENDING);
+        return w.toByteArray();
+    }
+
+    public static byte[] encodePictureMsgData(String sendID, String recvID, String clientMsgID,
+                                              String senderNickname, int senderPlatformID,
+                                              String pictureContentJson) {
+        return encodePictureMsgData(sendID, recvID, null, clientMsgID, senderNickname,
+                senderPlatformID, SESSION_SINGLE, pictureContentJson);
     }
 
     public static SendAck decodeSendMsgResp(byte[] raw) {
