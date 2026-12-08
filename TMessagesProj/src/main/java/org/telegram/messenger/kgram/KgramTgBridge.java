@@ -772,19 +772,13 @@ public final class KgramTgBridge {
                         });
                         for (OpenIMImClient.ChatMessage m : sorted) {
                             long seq = m.seq;
-                            if (seq > 0 && !seenSeq.add(seq)) {
-                                continue;
-                            }
-                            if (m.clientMsgID != null && m.clientMsgID.length() > 0 && !seenClient.add(m.clientMsgID)) {
-                                continue;
-                            }
-                            if (m.serverMsgID != null && m.serverMsgID.length() > 0 && !seenClient.add("s:" + m.serverMsgID)) {
+                            if (KgramReadDedupPolicy.alreadySeen(seenSeq, seenClient, seq, m.clientMsgID, m.serverMsgID)) {
                                 continue;
                             }
                             // seq<=0 → negative local id (never synthetic 1,2,3…)
                             int id = KgramHistoryPolicy.messageIdForSeq(seq, localMsgId.getAndDecrement());
                             boolean out = me.equals(m.sendID);
-                            boolean outUnread = out && id > 0 && id > peerHasRead;
+                            boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHasRead);
                             TLRPC.TL_message msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
                             try {
                                 long from = parseUserId(m.sendID);
@@ -1418,7 +1412,7 @@ public final class KgramTgBridge {
                     if (seq > 0) {
                         int id = (int) Math.min(seq, Integer.MAX_VALUE);
                         boolean out = me.equals(m.sendID);
-                        boolean outUnread = out && id > peerHas;
+                        boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHas);
                         TLRPC.TL_message msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
                         promotePendingToServer(account, dialogId, loc, clientId, msg, id);
                     } else {
@@ -1433,7 +1427,7 @@ public final class KgramTgBridge {
                 noteMessageKeys(dialogId, seq, clientId, serverId);
                 int id = (int) Math.min(seq, Integer.MAX_VALUE);
                 boolean out = me.equals(m.sendID);
-                boolean outUnread = out && id > peerHas;
+                boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHas);
                 TLRPC.TL_message msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
                 promotePendingToServer(account, dialogId, loc, clientId, msg, id);
                 if (seq > newMax) {
@@ -1458,7 +1452,7 @@ public final class KgramTgBridge {
             noteMessageKeys(dialogId, seq, clientId, serverId);
             int id = seq > 0 ? (int) Math.min(seq, Integer.MAX_VALUE) : localMsgId.getAndDecrement();
             boolean out = me.equals(m.sendID);
-            boolean outUnread = out && (seq <= 0 || id > peerHas);
+            boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHas);
             TLRPC.TL_message msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
             MessageObject mo = new MessageObject(account, msg, true, false);
             fresh.add(mo);
@@ -1713,12 +1707,20 @@ public final class KgramTgBridge {
             long maxSeq = 0;
             ArrayList<TLRPC.Message> built = new ArrayList<>();
             HashSet<Long> seenSeq = new HashSet<>();
+            HashSet<String> seenClient = new HashSet<>();
             for (OpenIMImClient.ChatMessage m : sorted) {
                 long seq = m.seq > 0 ? m.seq : 0;
-                if (seq > 0 && !seenSeq.add(seq)) continue;
-                int id = seq > 0 ? (int) Math.min(Math.max(seq, 1), Integer.MAX_VALUE) : localMsgId.getAndDecrement();
+                // seq=0 send-ACK stubs must not paint — they become a negative-id
+                // "already read" twin under the unread divider on reopen.
+                if (!KgramReadDedupPolicy.shouldPaintFromDiskCache(seq)) {
+                    continue;
+                }
+                if (KgramReadDedupPolicy.alreadySeen(seenSeq, seenClient, seq, m.clientMsgID, m.serverMsgID)) {
+                    continue;
+                }
+                int id = KgramHistoryPolicy.messageIdForSeq(seq, localMsgId.getAndDecrement());
                 boolean out = me.equals(m.sendID);
-                boolean outUnread = out && id > peerHas && id > 0;
+                boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHas);
                 TLRPC.TL_message msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
                 built.add(msg);
                 noteMessageKeys(dialogId, seq, m.clientMsgID, m.serverMsgID);
