@@ -883,6 +883,7 @@ public final class KgramTgBridge {
         NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.didReceiveNewMessages, dialogId, arr, false, 0);
 
         final String token = KgramSession.imToken(ctx);
+        ensureWebSocket();
         // friendVerify: confirm mutual friendship before send. requestFriend is only a
         // side-effect for non-friends and must not be treated as send authorization.
         OpenIMImClient.isFriendAsync(me, peer, token, friendRes -> {
@@ -914,7 +915,7 @@ public final class KgramTgBridge {
                 }));
                 return;
             }
-            OpenIMImClient.sendTextAsync(token, peer, nick, textMsg, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
+            OpenIMImClient.sendTextAsync(token, me, peer, nick, textMsg, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
                     MessagesController mc = MessagesController.getInstance(account);
                     if (!result.ok()) {
                         // Keep the same bubble; flip to error in-place (no delete+re-add pop).
@@ -1327,6 +1328,17 @@ public final class KgramTgBridge {
                     cm.text = OpenIMProtoLite.extractText(pm.content);
                     if (cm.text == null) {
                         cm.text = "";
+                    }
+                    // LiveKit 1:1 invite: alert callee; rewrite bubble text.
+                    if (KgramLiveKitPolicy.isInviteText(cm.text) && pm.sendID != null && !pm.sendID.equals(me)) {
+                        KgramLiveKitPolicy.Invite inv = KgramLiveKitPolicy.parseInvite(cm.text);
+                        if (inv.ok) {
+                            KgramLiveKitCalls.onInviteReceived(ctx, pm.sendID, inv.room, inv.video);
+                        }
+                        cm.text = KgramLiveKitPolicy.displayInviteText(inv.video);
+                    } else if (KgramLiveKitPolicy.isInviteText(cm.text)) {
+                        KgramLiveKitPolicy.Invite inv = KgramLiveKitPolicy.parseInvite(cm.text);
+                        cm.text = KgramLiveKitPolicy.displayInviteText(inv.video);
                     }
                     ArrayList<OpenIMImClient.ChatMessage> list = byPeer.get(peer);
                     if (list == null) {

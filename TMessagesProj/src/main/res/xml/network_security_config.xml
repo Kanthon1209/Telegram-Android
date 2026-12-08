@@ -7,10 +7,9 @@
             <certificates src="system" />
         </trust-anchors>
     </base-config>
-    <!-- kgram demo API host: HTTPS only. Trust the pinned kgram demo CA
-         (res/raw/kgram_demo_ca.pem, public certificate only) in addition to
-         system CAs. Never place a private key in this tree. -->
-    <domain-config cleartextTrafficPermitted="false">
+    <!-- kgram demo API host: HTTPS Chat/IM via pinned CA, plus cleartext LiveKit
+         ws://HOST:7880 (SFU signalling). Private keys must never appear in this tree. -->
+    <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">8.136.150.149</domain>
         <trust-anchors>
             <certificates src="system" />

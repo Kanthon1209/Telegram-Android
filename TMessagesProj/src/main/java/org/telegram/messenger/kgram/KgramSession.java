@@ -28,6 +28,11 @@ public final class KgramSession {
         return prefs(ctx).getString("imToken", "");
     }
 
+    public static String chatToken(Context ctx) {
+        String t = prefs(ctx).getString("chatToken", "");
+        return t != null ? t : "";
+    }
+
     public static String nickname(Context ctx) {
         String n = prefs(ctx).getString("nickname", "");
         if (n == null || n.length() == 0) {

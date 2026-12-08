@@ -30,6 +30,17 @@ public final class KgramServerConfig {
     public static final String MINIO = GATEWAY_API + "/objects";
 
     /**
+     * Client-side LiveKit URL fallback when Chat rtc/get_token returns empty or a
+     * loopback/docker-internal address. Prefer the serverUrl from Chat.
+     * Demo LiveKit listens on host network TCP 7880 (ws).
+     */
+    public static final String LIVEKIT_URL_FALLBACK = "ws://" + GATEWAY_HOST + ":7880";
+
+    /** When true, 1:1 call buttons go through LiveKit instead of Telegram VoIP/MTProto. */
+    public static final boolean ENABLE_LIVEKIT_1V1 = true;
+
+
+    /**
      * Demo unified verification code is enabled: registration accepts
      * {@link #DEMO_SUPER_VERIFY_CODE} (666666). This is a kgram demo policy,
      * not Telegram official "Test Backend".

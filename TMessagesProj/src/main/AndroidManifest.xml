@@ -441,6 +441,15 @@
             android:exported="false"
             android:parentActivityName="org.telegram.ui.kgram.KgramMainActivity"/>
 
+        <activity
+            android:name="org.telegram.ui.kgram.KgramLiveKitCallActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|uiMode|screenLayout|smallestScreenSize"
+            android:theme="@style/Theme.TMessages.TransparentWithAlerts"
+            android:excludeFromRecents="true"
+            android:supportsPictureInPicture="false"
+            android:exported="false"
+            android:taskAffinity="${applicationId}.kgram_livekit"/>
+
         <receiver
             android:name=".AutoMessageHeardReceiver"
             android:exported="false">

@@ -77,6 +77,33 @@ public final class OpenIMChatClient {
         }
     }
 
+
+    public static final class RtcToken {
+        public final int errCode;
+        public final String errMsg;
+        public final String errDlt;
+        public final String serverUrl;
+        public final String token;
+        public final String raw;
+
+        public RtcToken(int errCode, String errMsg, String errDlt, String serverUrl, String token, String raw) {
+            this.errCode = errCode;
+            this.errMsg = errMsg != null ? errMsg : "";
+            this.errDlt = errDlt != null ? errDlt : "";
+            this.serverUrl = serverUrl != null ? serverUrl : "";
+            this.token = token != null ? token : "";
+            this.raw = raw;
+        }
+
+        public boolean ok() {
+            return errCode == 0 && token.length() > 0;
+        }
+    }
+
+    public interface RtcCallback {
+        void onDone(RtcToken result);
+    }
+
     /** Ensure area code looks like +86 (leading +). */
     public static String normalizeAreaCode(String areaCode) {
         if (areaCode == null) {
@@ -242,6 +269,96 @@ public final class OpenIMChatClient {
         body.put("phoneNumber", normalizePhone(phoneNumber));
         body.put("password", password != null ? password : "");
         return postJson(KgramServerConfig.CHAT_API + "/account/login", body);
+    }
+
+
+    public static void getTokenForVideoMeetingAsync(String chatToken, String room, String identity, RtcCallback cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(getTokenForVideoMeeting(chatToken, room, identity));
+            } catch (Exception e) {
+                cb.onDone(rtcFromException(e));
+            }
+        });
+    }
+
+    /**
+     * Chat REST: POST /user/rtc/get_token (requires Chat user token header).
+     * Returns LiveKit serverUrl + JWT for the given room/identity.
+     */
+    public static RtcToken getTokenForVideoMeeting(String chatToken, String room, String identity) throws Exception {
+        if (chatToken == null || chatToken.length() == 0) {
+            return new RtcToken(ERR_ARGS, "token is empty", "chatToken required", "", "", null);
+        }
+        if (room == null || room.trim().length() == 0 || identity == null || identity.trim().length() == 0) {
+            return new RtcToken(ERR_ARGS, "ArgsError", "room and identity required", "", "", null);
+        }
+        JSONObject body = new JSONObject();
+        body.put("room", room.trim());
+        body.put("identity", identity.trim());
+        return postJsonRtc(KgramServerConfig.CHAT_API + "/user/rtc/get_token", body, chatToken);
+    }
+
+    private static RtcToken rtcFromException(Exception e) {
+        String msg;
+        if (e instanceof UnknownHostException) {
+            msg = "UnknownHostException: " + e.getMessage();
+        } else if (e instanceof SocketTimeoutException) {
+            msg = "timeout: " + e.getMessage();
+        } else if (e instanceof ConnectException) {
+            msg = "ConnectException: " + e.getMessage();
+        } else {
+            msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+        }
+        return new RtcToken(ERR_NETWORK, msg, "", "", "", null);
+    }
+
+    private static RtcToken postJsonRtc(String urlStr, JSONObject body, String chatToken) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            java.net.URL url = new java.net.URL(urlStr);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(20000);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("operationID", "kgram-rtc-" + UUID.randomUUID());
+            conn.setRequestProperty("token", chatToken);
+
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(bytes.length);
+            OutputStream os = conn.getOutputStream();
+            os.write(bytes);
+            os.flush();
+            os.close();
+
+            int code = conn.getResponseCode();
+            InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            if (is == null) {
+                return new RtcToken(code, "HTTP " + code, "", "", "", null);
+            }
+            String raw = readAll(is);
+            JSONObject root = new JSONObject(raw);
+            int errCode = root.optInt("errCode", -1);
+            String errMsg = root.optString("errMsg", "");
+            String errDlt = root.optString("errDlt", "");
+            String serverUrl = "";
+            String token = "";
+            if (root.has("data") && !root.isNull("data")) {
+                JSONObject data = root.getJSONObject("data");
+                serverUrl = data.optString("serverUrl", "");
+                if (serverUrl.length() == 0) {
+                    serverUrl = data.optString("serverURL", "");
+                }
+                token = data.optString("token", "");
+            }
+            return new RtcToken(errCode, errMsg, errDlt, serverUrl, token, raw);
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
     }
 
     private static Result postJson(String urlStr, JSONObject body) throws Exception {

@@ -195,9 +195,13 @@ public final class OpenIMImClient {
     }
 
     public static void sendTextAsync(String imToken, String recvID, String senderNickname, String text, String clientMsgID, Callback<JSONObject> cb) {
+        sendTextAsync(imToken, null, recvID, senderNickname, text, clientMsgID, cb);
+    }
+
+    public static void sendTextAsync(String imToken, String sendID, String recvID, String senderNickname, String text, String clientMsgID, Callback<JSONObject> cb) {
         EXEC.execute(() -> {
             try {
-                cb.onDone(sendText(imToken, recvID, senderNickname, text, clientMsgID));
+                cb.onDone(sendText(imToken, sendID, recvID, senderNickname, text, clientMsgID));
             } catch (Exception e) {
                 cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
             }
@@ -205,7 +209,7 @@ public final class OpenIMImClient {
     }
 
     public static void sendTextAsync(String imToken, String recvID, String senderNickname, String text, Callback<JSONObject> cb) {
-        sendTextAsync(imToken, recvID, senderNickname, text, null, cb);
+        sendTextAsync(imToken, null, recvID, senderNickname, text, null, cb);
     }
 
     /** Official friend request as the token subject. Does not force-add the peer. */
@@ -743,33 +747,69 @@ public final class OpenIMImClient {
     }
 
     public static ApiResult<JSONObject> sendText(String imToken, String recvID, String senderNickname, String text) throws Exception {
-        return sendText(imToken, recvID, senderNickname, text, null);
+        return sendText(imToken, null, recvID, senderNickname, text, null);
+    }
+
+    public static ApiResult<JSONObject> sendText(String imToken, String recvID, String senderNickname, String text, String clientMsgID) throws Exception {
+        return sendText(imToken, null, recvID, senderNickname, text, clientMsgID);
     }
 
     /**
-     * Send a 1:1 text message through the kgram gateway. The gateway authenticates
-     * the user IM token and forces sendID to that user; the client cannot impersonate.
+     * Send text via official OpenIM WSS uplink (reqIdentifier=1003).
+     * Does not call admin {@code /msg/send_msg} or gateway HTTP {@code /v1/messages/send}.
+     * {@code sendID} must be the logged-in user (token subject).
      */
-    public static ApiResult<JSONObject> sendText(String imToken, String recvID, String senderNickname, String text, String clientMsgID) throws Exception {
+    public static ApiResult<JSONObject> sendText(String imToken, String sendID, String recvID,
+                                                 String senderNickname, String text, String clientMsgID) throws Exception {
         if (clientMsgID == null || clientMsgID.length() == 0) {
             clientMsgID = UUID.randomUUID().toString();
         }
-        JSONObject body = new JSONObject();
-        body.put("recvID", recvID);
-        body.put("senderNickname", senderNickname != null ? senderNickname : "");
-        body.put("text", text);
-        body.put("clientMsgID", clientMsgID);
-        Raw raw = post(KgramServerConfig.GATEWAY_API + "/v1/messages/send", body, imToken);
-        if (raw.data == null) {
-            raw.data = new JSONObject();
+        if (sendID == null || sendID.length() == 0) {
+            // Prefer the WS session user; bridge always passes sendID explicitly.
+            sendID = "";
         }
+        OpenIMWebSocket ws = OpenIMWebSocket.getInstance();
+        // If the live WS session belongs to another user, restart it as sendID before sending.
+        // Only when sendID is given: legacy callers pass null and reuse the session.
+        restartWebSocketIfUserMismatch(ws, sendID);
+        if (!ws.isConnected()) {
+            if (sendID.length() == 0) {
+                return new ApiResult<>(-1, "sendID required to start websocket", "", null, null);
+            }
+            ws.start(sendID, imToken);
+            for (int i = 0; i < 50 && !ws.isConnected(); i++) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        OpenIMWebSocket.SendResult sr = ws.sendTextMessage(recvID, senderNickname, text, clientMsgID);
+        JSONObject data = sr.data != null ? sr.data : new JSONObject();
         try {
-            if (!raw.data.has("clientMsgID") || raw.data.optString("clientMsgID").length() == 0) {
-                raw.data.put("clientMsgID", clientMsgID);
+            if (!data.has("clientMsgID") || data.optString("clientMsgID").length() == 0) {
+                data.put("clientMsgID", clientMsgID);
             }
         } catch (Exception ignore) {
         }
-        return new ApiResult<>(raw.errCode, raw.errMsg, raw.errDlt, raw.data, raw.raw);
+        return new ApiResult<>(sr.errCode, sr.errMsg, "", data, data.toString());
+    }
+
+    /**
+     * If the current WS session is authenticated as a different user than {@code sendID},
+     * stop it so the caller reconnects as {@code sendID}. No-op when sendID is empty
+     * or no session user is known.
+     */
+    private static void restartWebSocketIfUserMismatch(OpenIMWebSocket ws, String sendID) {
+        if (sendID == null || sendID.length() == 0) {
+            return;
+        }
+        String wsUser = ws.getUserID();
+        if (wsUser != null && wsUser.length() > 0 && !wsUser.equals(sendID)) {
+            ws.stop();
+        }
     }
 
     /**
