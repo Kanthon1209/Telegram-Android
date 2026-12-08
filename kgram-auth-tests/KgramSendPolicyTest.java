@@ -37,6 +37,8 @@ public final class KgramSendPolicyTest {
 
         testWsWriteSerializationAndSendIdRestart(args.length > 0 ? Paths.get(args[0]) : Paths.get(".."));
 
+        testUplinkUsesBinaryFrames(args.length > 0 ? Paths.get(args[0]) : Paths.get(".."));
+
         System.out.println("OK: all KgramSendPolicy checks passed");
     }
 
@@ -48,14 +50,14 @@ public final class KgramSendPolicyTest {
         expect(pingLock != null, "ping sendText must be inside a synchronized (lock) block");
         // Only the business send, not the ping, is in sendTextMessage.
         String send = braceBody(ws, "public SendResult sendTextMessage(String recvID, String groupID, int sessionType");
-        int bizSend = send.indexOf("ws.sendText(frame.toString())");
+        int bizSend = send.indexOf("ws.sendBinary(encodeUplinkFrame(frame))");
         int[] sendLock = lockSpanAround(send, bizSend, "business send");
-        expect(sendLock != null, "business sendText must be inside a synchronized (lock) block");
+        expect(sendLock != null, "business sendBinary must be inside a synchronized (lock) block");
         String locked = sendLock == null ? "" : send.substring(sendLock[0], sendLock[1]);
         expect(locked.contains("if (socket != ws || !ws.isOpen())"),
                 "locked send must verify the socket is still the live one");
         int stale = locked.indexOf("pendingSends.remove(msgIncr);");
-        expect(stale >= 0 && stale < locked.indexOf("ws.sendText("),
+        expect(stale >= 0 && stale < locked.indexOf("ws.sendBinary("),
                 "stale socket must drop pending send before writing");
         expect(ws.contains("public String getUserID()"), "OpenIMWebSocket exposes session userID");
 
@@ -80,6 +82,43 @@ public final class KgramSendPolicyTest {
         String livekit = read(root, "TMessagesProj/src/main/java/org/telegram/messenger/kgram/KgramLiveKitCalls.java");
         expect(livekit.contains("sendTextAsync(imToken, me, peer, nick, text, null"),
                 "KgramLiveKitCalls passes sendID to sendTextAsync");
+    }
+
+    /**
+     * OpenIM msggateway readMessage() returns only BinaryMessage payloads to the
+     * business handler; a TextMessage is accepted only as {"type":"ping"|"pong"}
+     * ("not support text message type" otherwise). So every 1003 business frame
+     * (text + picture, single + group) must go out via sendBinary, ping stays text.
+     */
+    private static void testUplinkUsesBinaryFrames(Path root) throws Exception {
+        String ws = read(root, "TMessagesProj/src/main/java/org/telegram/messenger/kgram/OpenIMWebSocket.java");
+        expect(!ws.contains("ws.sendText(frame.toString())"),
+                "no business frame may be sent as a WS text frame");
+        String text = braceBody(ws, "public SendResult sendTextMessage(String recvID, String groupID, int sessionType");
+        String pic = braceBody(ws, "public SendResult sendPictureMessage(String recvID, String groupID, int sessionType");
+        expect(text.contains("ws.sendBinary(encodeUplinkFrame(frame))"), "text send (single/group) uses binary frame");
+        expect(pic.contains("ws.sendBinary(encodeUplinkFrame(frame))"), "picture send (single/group) uses binary frame");
+        expect(!text.contains("ws.sendText(") && !pic.contains("ws.sendText("), "business sends must not call sendText");
+        int binaryWrites = countOccurrences(ws, "ws.sendBinary(");
+        expect(binaryWrites == 2, "exactly the two business send paths write binary frames, got " + binaryWrites);
+        String ping = braceBody(ws, "private final Runnable pingRunnable");
+        expect(ping.contains("ws.sendText(\"{\\\"type\\\":\\\"ping\\\"}\")"), "ping stays a WS text frame (OpenIM accepts text ping)");
+        expect(!ping.contains("ws.sendBinary("), "ping must not be switched to binary");
+        String enc = braceBody(ws, "static byte[] encodeUplinkFrame(JSONObject frame)");
+        expect(enc.contains("frame.toString().getBytes(StandardCharsets.UTF_8)"),
+                "uplink frame is the JSON envelope encoded as UTF-8 bytes");
+        // Downlink: binary + gzip parsing is unchanged.
+        expect(ws.contains("public void onBinaryMessage(WebSocket websocket, byte[] binary)"),
+                "downlink binary handler kept");
+        expect(ws.contains("new java.util.zip.GZIPInputStream("), "downlink gzip decoding kept");
+    }
+
+    private static int countOccurrences(String s, String needle) {
+        int n = 0;
+        for (int i = s.indexOf(needle); i >= 0; i = s.indexOf(needle, i + needle.length())) {
+            n++;
+        }
+        return n;
     }
 
     private static String read(Path root, String rel) throws Exception {

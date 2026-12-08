@@ -317,7 +317,9 @@ public final class OpenIMWebSocket {
                     pendingSends.remove(msgIncr);
                     return new SendResult(-1, "websocket not connected", null);
                 }
-                ws.sendText(frame.toString());
+                // OpenIM msggateway rejects business frames sent as WS text frames
+                // ("not support text message type"); uplink must be a binary frame.
+                ws.sendBinary(encodeUplinkFrame(frame));
             }
         } catch (Throwable t) {
             pendingSends.remove(msgIncr);
@@ -388,7 +390,9 @@ public final class OpenIMWebSocket {
                     pendingSends.remove(msgIncr);
                     return new SendResult(-1, "websocket not connected", null);
                 }
-                ws.sendText(frame.toString());
+                // OpenIM msggateway rejects business frames sent as WS text frames
+                // ("not support text message type"); uplink must be a binary frame.
+                ws.sendBinary(encodeUplinkFrame(frame));
             }
         } catch (Throwable t) {
             pendingSends.remove(msgIncr);
@@ -406,6 +410,17 @@ public final class OpenIMWebSocket {
             return new SendResult(-1, "send interrupted", null);
         }
         return new SendResult(pending.errCode, pending.errMsg, pending.data);
+    }
+
+    /**
+     * OpenIM msggateway (client_conn.go readMessage) only accepts WS binary
+     * frames for business requests; a text frame is parsed only as
+     * {"type":"ping"|"pong"} and anything else fails with
+     * "not support text message type". The JS-style JSON envelope is therefore
+     * sent as UTF-8 bytes in a binary frame. Ping stays a text frame.
+     */
+    static byte[] encodeUplinkFrame(JSONObject frame) {
+        return frame.toString().getBytes(StandardCharsets.UTF_8);
     }
 
     private void completePendingSend(String msgIncr, int errCode, String errMsg, JSONObject data) {
