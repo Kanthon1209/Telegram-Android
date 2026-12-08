@@ -16,6 +16,7 @@ javac --release 17 -encoding UTF-8 -cp "$JSON_JAR" -d "$OUT" \
   "$ROOT/TMessagesProj/src/main/java/org/telegram/messenger/kgram/KgramLiveKitPolicy.java" \
   "$ROOT/TMessagesProj/src/main/java/org/telegram/messenger/kgram/KgramMediaPolicy.java" \
   "$ROOT/TMessagesProj/src/main/java/org/telegram/messenger/kgram/KgramFaceUrlPolicy.java" \
+  "$ROOT/TMessagesProj/src/main/java/org/telegram/messenger/kgram/KgramObjectUrlPolicy.java" \
   "$ROOT/TMessagesProj/src/main/java/org/telegram/messenger/kgram/OpenIMProtoLite.java" \
   "$ROOT/kgram-auth-tests/KgramAuthPolicyTest.java" \
   "$ROOT/kgram-auth-tests/KgramTokenPolicyTest.java" \
@@ -25,7 +26,8 @@ javac --release 17 -encoding UTF-8 -cp "$JSON_JAR" -d "$OUT" \
   "$ROOT/kgram-auth-tests/KgramMediaPolicyTest.java" \
   "$ROOT/kgram-auth-tests/KgramFaceUrlPolicyTest.java" \
   "$ROOT/TMessagesProj/src/main/java/org/telegram/messenger/kgram/KgramFeaturePolicy.java" \
-  "$ROOT/kgram-auth-tests/KgramFeaturePolicyTest.java"
+  "$ROOT/kgram-auth-tests/KgramFeaturePolicyTest.java" \
+  "$ROOT/kgram-auth-tests/KgramObjectUrlPolicyTest.java"
 java -cp "$OUT:$JSON_JAR" KgramAuthPolicyTest "$ROOT"
 java -cp "$OUT:$JSON_JAR" KgramTokenPolicyTest
 java -cp "$OUT:$JSON_JAR" KgramSendPolicyTest "$ROOT"
@@ -34,3 +36,4 @@ java -cp "$OUT:$JSON_JAR" KgramLiveKitPolicyTest "$ROOT"
 java -cp "$OUT:$JSON_JAR" KgramMediaPolicyTest
 java -cp "$OUT:$JSON_JAR" KgramFaceUrlPolicyTest
 java -cp "$OUT:$JSON_JAR" KgramFeaturePolicyTest "$ROOT"
+java -cp "$OUT:$JSON_JAR" KgramObjectUrlPolicyTest

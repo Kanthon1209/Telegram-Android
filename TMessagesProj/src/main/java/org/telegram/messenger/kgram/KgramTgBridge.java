@@ -1746,47 +1746,67 @@ public final class KgramTgBridge {
     }
 
     private static boolean downloadUrlToFile(String urlStr, File dest) {
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL(urlStr);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(30000);
-            conn.setInstanceFollowRedirects(true);
-            int code = conn.getResponseCode();
-            if (code >= 400) {
-                return false;
-            }
-            InputStream is = conn.getInputStream();
-            File tmp = new File(dest.getAbsolutePath() + ".part");
-            try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = is.read(buf)) > 0) {
-                    fos.write(buf, 0, n);
+        // Loopback / private object URLs (e.g. http://127.0.0.1:10002/object/...) → gateway.
+        String current = KgramObjectUrlPolicy.rewrite(urlStr);
+        for (int hop = 0; hop < 6; hop++) {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(current);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                // Manual redirect handling: HttpURLConnection does not follow https → http
+                // redirects, and OpenIM /object/<name> answers 302 to a presigned http MinIO URL.
+                conn.setInstanceFollowRedirects(false);
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.length() == 0) {
+                        return false;
+                    }
+                    String next = new URL(url, loc).toString();
+                    next = KgramObjectUrlPolicy.rewrite(next);
+                    if (next.equals(current)) {
+                        return false;
+                    }
+                    current = next;
+                    continue;
                 }
-                fos.flush();
-            }
-            is.close();
-            if (!tmp.renameTo(dest)) {
-                // fallback copy
-                try (InputStream in = new java.io.FileInputStream(tmp); FileOutputStream out = new FileOutputStream(dest)) {
+                if (code < 200 || code >= 300) {
+                    return false;
+                }
+                InputStream is = conn.getInputStream();
+                File tmp = new File(dest.getAbsolutePath() + ".part");
+                try (FileOutputStream fos = new FileOutputStream(tmp)) {
                     byte[] buf = new byte[8192];
                     int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    while ((n = is.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                    }
+                    fos.flush();
                 }
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
-            }
-            return dest.exists() && dest.length() > 0;
-        } catch (Throwable t) {
-            FileLog.e(t);
-            return false;
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
+                is.close();
+                if (!tmp.renameTo(dest)) {
+                    // fallback copy
+                    try (InputStream in = new java.io.FileInputStream(tmp); FileOutputStream out = new FileOutputStream(dest)) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
+                return dest.exists() && dest.length() > 0;
+            } catch (Throwable t) {
+                FileLog.e(t);
+                return false;
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
             }
         }
+        return false;
     }
 
     /** Mark our own conversation cursor as read on OpenIM (fires receipt to peer). */

@@ -73,7 +73,7 @@ public final class KgramMediaPolicy {
             JSONObject big = firstObj(root, "bigPicture", "BigPicture");
             JSONObject snap = firstObj(root, "snapshotPicture", "SnapshotPicture");
             if (source != null) {
-                p.url = nonEmpty(source.optString("url", null));
+                p.url = nonEmpty(KgramObjectUrlPolicy.rewrite(source.optString("url", null)));
                 p.width = source.optInt("width", 0);
                 p.height = source.optInt("height", 0);
                 p.size = source.optLong("size", 0);
@@ -81,14 +81,14 @@ public final class KgramMediaPolicy {
                 p.uuid = nonEmpty(source.optString("uuid", null));
             }
             if ((p.url == null || p.url.length() == 0) && big != null) {
-                p.url = nonEmpty(big.optString("url", null));
+                p.url = nonEmpty(KgramObjectUrlPolicy.rewrite(big.optString("url", null)));
                 if (p.width <= 0) p.width = big.optInt("width", 0);
                 if (p.height <= 0) p.height = big.optInt("height", 0);
                 if (p.size <= 0) p.size = big.optLong("size", 0);
                 if (p.type == null) p.type = nonEmpty(big.optString("type", null));
             }
             if (snap != null) {
-                p.snapshotUrl = nonEmpty(snap.optString("url", null));
+                p.snapshotUrl = nonEmpty(KgramObjectUrlPolicy.rewrite(snap.optString("url", null)));
                 if (p.width <= 0) p.width = snap.optInt("width", 0);
                 if (p.height <= 0) p.height = snap.optInt("height", 0);
             }
@@ -114,6 +114,8 @@ public final class KgramMediaPolicy {
      */
     public static String buildPictureContentJson(String url, int width, int height, long size, String mimeType) {
         if (url == null) url = "";
+        // Never publish a loopback object URL (e.g. http://127.0.0.1:10002/object/...) to peers.
+        url = KgramObjectUrlPolicy.rewrite(url);
         if (width <= 0) width = 800;
         if (height <= 0) height = 800;
         if (size < 0) size = 0;
