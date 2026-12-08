@@ -15,6 +15,8 @@ public final class OpenIMProtoLite {
 
     public static final int CONTENT_TEXT = 101;
     public static final int CONTENT_PICTURE = 102;
+    /** OpenIM SoundElem (voice note). */
+    public static final int CONTENT_VOICE = 103;
     public static final int CONTENT_HAS_READ_RECEIPT = 2200;
 
     public static final class PushMsg {
@@ -128,6 +130,12 @@ public final class OpenIMProtoLite {
                         msg.contentType = CONTENT_PICTURE;
                     }
                     out.messages.add(msg);
+                } else if (msg.contentType == CONTENT_VOICE
+                        || (msg.contentType == 0 && KgramMediaPolicy.looksLikeVoiceJson(msg.content))) {
+                    if (msg.contentType == 0) {
+                        msg.contentType = CONTENT_VOICE;
+                    }
+                    out.messages.add(msg);
                 } else if (msg.contentType == CONTENT_TEXT || (msg.content != null && msg.content.contains("\"content\""))) {
                     if (msg.contentType == 0) {
                         msg.contentType = CONTENT_TEXT;
@@ -138,6 +146,9 @@ public final class OpenIMProtoLite {
                     // Do not coerce picture JSON into text.
                     if (KgramMediaPolicy.looksLikePictureJson(msg.content)) {
                         msg.contentType = CONTENT_PICTURE;
+                        out.messages.add(msg);
+                    } else if (KgramMediaPolicy.looksLikeVoiceJson(msg.content)) {
+                        msg.contentType = CONTENT_VOICE;
                         out.messages.add(msg);
                     } else {
                         String text = extractText(msg.content);
@@ -454,6 +465,19 @@ public final class OpenIMProtoLite {
                                               String clientMsgID, String senderNickname,
                                               int senderPlatformID, int sessionType,
                                               String pictureContentJson) {
+        return encodeMediaMsgData(sendID, recvID, groupID, clientMsgID, senderNickname,
+                senderPlatformID, sessionType, CONTENT_PICTURE, pictureContentJson);
+    }
+
+    /**
+     * Encode a media {@code sdkws.MsgData} with an explicit contentType
+     * (102 PictureElem, 103 SoundElem) for WSSendMsg. {@code contentJson} is the
+     * OpenIM element JSON and is sent verbatim.
+     */
+    public static byte[] encodeMediaMsgData(String sendID, String recvID, String groupID,
+                                            String clientMsgID, String senderNickname,
+                                            int senderPlatformID, int sessionType,
+                                            int contentType, String pictureContentJson) {
         if (sendID == null) sendID = "";
         if (recvID == null) recvID = "";
         if (groupID == null) groupID = "";
@@ -475,7 +499,7 @@ public final class OpenIMProtoLite {
         w.writeString(7, senderNickname);
         w.writeInt32(9, sessionType);
         w.writeInt32(10, MSG_FROM_USER);
-        w.writeInt32(11, CONTENT_PICTURE);
+        w.writeInt32(11, contentType > 0 ? contentType : CONTENT_PICTURE);
         w.writeBytes(12, pictureContentJson.getBytes(StandardCharsets.UTF_8));
         w.writeInt64(15, now);
         w.writeInt64(16, now);

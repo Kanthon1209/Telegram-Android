@@ -11,9 +11,11 @@ package org.telegram.messenger.kgram;
  *   <li>OpenIM group chats and creating a group ({@link Feature#GROUP})</li>
  *   <li>LiveKit 1:1 calls from the chat / profile call buttons ({@link Feature#CALL});
  *       VoIPHelper routes them to LiveKit and blocks MTProto itself</li>
+ *   <li>voice notes ({@link Feature#VOICE}): record → /object upload → WSS 1003 SoundElem
+ *       (contentType=103); incoming / history voice renders as a Telegram voice bubble</li>
  * </ul>
  * Still hidden / disabled, as in the original hide strategy:
- * files, voice, video, stickers, location, polls, channels, secret chats,
+ * files, video (including round video notes), stickers, location, polls, channels, secret chats,
  * Telegram invite-link join / invite links ({@link Feature#GROUP_INVITE}),
  * and the Telegram calls tab / recent calls / group-call creation
  * ({@link Feature#CALL_LOG}).
@@ -41,10 +43,11 @@ public final class KgramFeaturePolicy {
         OTHER
     }
 
-    /** Text (1:1 and group), pictures, OpenIM groups, and LiveKit 1:1 calls are wired. */
+    /** Text (1:1 and group), pictures, voice notes, OpenIM groups, and LiveKit 1:1 calls are wired. */
     public static boolean isImplemented(Feature feature) {
         return feature == Feature.TEXT
                 || feature == Feature.IMAGE
+                || feature == Feature.VOICE
                 || feature == Feature.GROUP
                 || feature == Feature.CALL;
     }
@@ -65,8 +68,6 @@ public final class KgramFeaturePolicy {
         switch (feature) {
             case FILE:
                 return "发送文件尚未接入，暂不可用";
-            case VOICE:
-                return "发送语音尚未接入，暂不可用";
             case VIDEO:
                 return "发送视频尚未接入，暂不可用";
             case STICKER:
@@ -85,6 +86,7 @@ public final class KgramFeaturePolicy {
                 return "通话记录尚未接入，暂不可用";
             case TEXT:
             case IMAGE:
+            case VOICE:
             case GROUP:
             case CALL:
                 return "";
@@ -137,8 +139,9 @@ public final class KgramFeaturePolicy {
             // Picture messages are wired (kgram #7).
             return null;
         }
-        if (voice) {
-            return Feature.VOICE;
+        if (voice && !roundVideo) {
+            // Voice notes are wired (OpenIM SoundElem 103) — KgramTgBridge.sendVoiceOpenIM.
+            return null;
         }
         if (roundVideo || hasVideo) {
             return Feature.VIDEO;

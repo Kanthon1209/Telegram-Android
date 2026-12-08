@@ -31,6 +31,10 @@ public final class KgramReadDedupPolicy {
         public int pictureWidth;
         public int pictureHeight;
         public String contentJson;
+        public String voiceUrl;
+        public long voiceDurationSec;
+        public long voiceSize;
+        public String voiceType;
 
         public IdentityMsg() {}
 
@@ -129,6 +133,18 @@ public final class KgramReadDedupPolicy {
         if ((out.contentJson == null || out.contentJson.length() == 0) && donor.contentJson != null && donor.contentJson.length() > 0) {
             out.contentJson = donor.contentJson;
         }
+        if ((out.voiceUrl == null || out.voiceUrl.length() == 0) && donor.voiceUrl != null && donor.voiceUrl.length() > 0) {
+            out.voiceUrl = donor.voiceUrl;
+        }
+        if (out.voiceDurationSec <= 0 && donor.voiceDurationSec > 0) {
+            out.voiceDurationSec = donor.voiceDurationSec;
+        }
+        if (out.voiceSize <= 0 && donor.voiceSize > 0) {
+            out.voiceSize = donor.voiceSize;
+        }
+        if ((out.voiceType == null || out.voiceType.length() == 0) && donor.voiceType != null && donor.voiceType.length() > 0) {
+            out.voiceType = donor.voiceType;
+        }
         return out;
     }
 
@@ -148,6 +164,10 @@ public final class KgramReadDedupPolicy {
         c.pictureWidth = m.pictureWidth;
         c.pictureHeight = m.pictureHeight;
         c.contentJson = m.contentJson;
+        c.voiceUrl = m.voiceUrl;
+        c.voiceDurationSec = m.voiceDurationSec;
+        c.voiceSize = m.voiceSize;
+        c.voiceType = m.voiceType;
         return c;
     }
 

@@ -904,13 +904,16 @@ public class ChatActivityEnterView extends FrameLayout implements
             if (delegate == null || parentActivity == null) {
                 return;
             }
-            // kgram: voice notes and round video are not on OpenIM yet.
-            if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.VOICE)) {
+            // kgram: voice notes are wired to OpenIM (SoundElem 103); round video is not.
+            // Check the mode-specific feature so unhiding voice does not unhide round video.
+            {
                 org.telegram.messenger.kgram.KgramFeaturePolicy.Feature kind = isInVideoMode()
                         ? org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.VIDEO
                         : org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.VOICE;
-                org.telegram.messenger.kgram.KgramUnavailable.show(kind);
-                return;
+                if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(kind)) {
+                    org.telegram.messenger.kgram.KgramUnavailable.show(kind);
+                    return;
+                }
             }
             delegate.onPreAudioVideoRecord();
             calledRecordRunnable = true;

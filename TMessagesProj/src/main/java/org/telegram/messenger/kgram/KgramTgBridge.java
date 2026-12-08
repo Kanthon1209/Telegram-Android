@@ -1256,6 +1256,10 @@ public final class KgramTgBridge {
                 && looksLikeImagePath(params.path))) {
             return sendPictureOpenIM(account, params);
         }
+        // Voice notes: recorded document with a voice audio attribute + local .ogg path.
+        if (isVoiceSendParams(params)) {
+            return sendVoiceOpenIM(account, params);
+        }
         if (params.message == null || params.message.length() == 0) {
             return false;
         }
@@ -1480,6 +1484,162 @@ public final class KgramTgBridge {
         return true;
     }
 
+    /** Voice note send: a TL_document carrying a voice audio attribute, plus the local recording path. */
+    static boolean isVoiceSendParams(SendMessagesHelper.SendMessageParams params) {
+        if (params == null || params.document == null || params.document.attributes == null) {
+            return false;
+        }
+        if (params.photo != null || params.videoEditedInfo != null || params.poll != null
+                || params.game != null || params.location != null) {
+            return false;
+        }
+        for (int i = 0; i < params.document.attributes.size(); i++) {
+            TLRPC.DocumentAttribute attr = params.document.attributes.get(i);
+            if (attr instanceof TLRPC.TL_documentAttributeAudio
+                    && ((TLRPC.TL_documentAttributeAudio) attr).voice) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static double voiceDurationSecFromParams(SendMessagesHelper.SendMessageParams params) {
+        if (params == null || params.document == null || params.document.attributes == null) {
+            return 0;
+        }
+        for (int i = 0; i < params.document.attributes.size(); i++) {
+            TLRPC.DocumentAttribute attr = params.document.attributes.get(i);
+            if (attr instanceof TLRPC.TL_documentAttributeAudio) {
+                return ((TLRPC.TL_documentAttributeAudio) attr).duration;
+            }
+        }
+        return 0;
+    }
+
+    /** Upload recorded voice to OpenIM object store, then send SoundElem (contentType=103) over WSS 1003. */
+    public static boolean sendVoiceOpenIM(final int account, final SendMessagesHelper.SendMessageParams params) {
+        Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+        if (!enabled(ctx) || params == null || params.peer == 0) {
+            return false;
+        }
+        final String path = params.path;
+        if (path == null || path.length() == 0) {
+            FileLog.e("kgram voice send missing local path");
+            return false;
+        }
+        final File localFile = new File(path);
+        if (!localFile.exists() || localFile.length() <= 0) {
+            FileLog.e("kgram voice send file missing " + path);
+            return false;
+        }
+        final String me = KgramSession.userID(ctx);
+        final long dialogId = params.peer;
+        final boolean isGroup = dialogId < 0;
+        final String peer = isGroup ? null : openImId(dialogId);
+        final String groupID = isGroup ? KgramGroupIds.groupIdForDialog(ctx, dialogId) : null;
+        if (isGroup && (groupID == null || groupID.length() == 0)) {
+            return false;
+        }
+        final String nick = KgramSession.nickname(ctx);
+        final int localId = localMsgId.getAndDecrement();
+        final String clientMsgID = java.util.UUID.randomUUID().toString();
+        pendingLocalClientMsg.put(localId, clientMsgID);
+        pendingClientLocalId.put(clientMsgID, localId);
+
+        final double durSecD = voiceDurationSecFromParams(params);
+        final long durationSec = durSecD > 0 ? Math.max(1, Math.round(durSecD)) : 0;
+        final String soundType = KgramMediaPolicy.soundTypeForPath(path);
+
+        OpenIMImClient.ChatMessage pending = new OpenIMImClient.ChatMessage();
+        pending.sendID = me;
+        pending.recvID = peer;
+        pending.clientMsgID = clientMsgID;
+        pending.contentType = OpenIMProtoLite.CONTENT_VOICE;
+        pending.voiceUrl = path; // local recording for immediate playback until upload finishes
+        pending.voiceDurationSec = durationSec;
+        pending.voiceSize = localFile.length();
+        pending.voiceType = soundType;
+        pending.text = KgramMediaPolicy.VOICE_PLACEHOLDER;
+        pending.sendTime = System.currentTimeMillis();
+        MessageObject mo = messageObjectFromChatMessage(account, me, isGroup ? groupID : peer,
+                dialogId, isGroup, pending, localId, true, true);
+        mo.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SENDING;
+        mo.messageOwner.attachPath = path;
+        mo.attachPathExists = true;
+        mo.mediaExists = true;
+        ArrayList<MessageObject> arr = new ArrayList<>();
+        arr.add(mo);
+        MessagesController.getInstance(account).dialogMessage.put(dialogId, arr);
+        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.didReceiveNewMessages, dialogId, arr, false, 0);
+
+        final String token = KgramSession.imToken(ctx);
+        ensureWebSocket();
+        Runnable doSend = () -> {
+            String ext = KgramMediaPolicy.voiceFileExtension(soundType, path);
+            String objectName = (me != null ? me : "user") + "/voice_" + System.currentTimeMillis() + ext;
+            OpenIMImClient.uploadVoiceAsync(localFile, objectName, soundType, token, up -> {
+                if (up == null || !up.ok() || up.data == null || up.data.length() == 0) {
+                    AndroidUtilities.runOnUIThread(() -> {
+                        clearPendingMaps(localId, clientMsgID);
+                        mo.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+                        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.messageSendError, localId);
+                        FileLog.e("kgram voice upload fail " + (up == null ? "null" : up.errCode + "/" + up.errMsg));
+                        try {
+                            Toast.makeText(ctx, "语音上传失败", Toast.LENGTH_SHORT).show();
+                        } catch (Throwable ignore) {
+                        }
+                    });
+                    return;
+                }
+                final String url = up.data;
+                String contentJson = KgramMediaPolicy.buildVoiceContentJson(url, durationSec, localFile.length(), soundType);
+                OpenIMImClient.sendVoiceAsync(token, me, peer, groupID, nick, contentJson, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
+                    handleSendTextResult(account, ctx, me, peer, groupID, dialogId, isGroup, localId, clientMsgID,
+                            KgramMediaPolicy.VOICE_PLACEHOLDER, mo.messageOwner, result);
+                    if (result != null && result.ok()) {
+                        // Keep the local recording for playback; remember the remote URL on the pending record.
+                        pending.voiceUrl = url;
+                        pending.contentJson = contentJson;
+                        mo.messageOwner.attachPath = path;
+                        mo.attachPathExists = true;
+                        mo.mediaExists = true;
+                    }
+                }));
+            });
+        };
+        if (isGroup) {
+            doSend.run();
+            return true;
+        }
+        // friendVerify stays on for 1:1 voice, same as text / picture. No import_friend.
+        OpenIMImClient.isFriendAsync(me, peer, token, friendRes -> {
+            boolean mutual = friendRes != null && friendRes.ok() && friendRes.data != null
+                    && KgramSendPolicy.mayAttemptTextSend(friendRes.data.mutual());
+            if (!mutual) {
+                final int failCode = (friendRes != null && !friendRes.ok() && friendRes.errCode != 0)
+                        ? friendRes.errCode
+                        : KgramSendPolicy.ERR_NOT_PEERS_FRIEND;
+                OpenIMImClient.requestFriendAsync(peer, token, reqRes -> AndroidUtilities.runOnUIThread(() -> {
+                    clearPendingMaps(localId, clientMsgID);
+                    boolean requested = reqRes != null && reqRes.ok();
+                    String userMsg = failCode == KgramSendPolicy.ERR_NOT_PEERS_FRIEND
+                            ? KgramSendPolicy.notFriendUserMessage(requested)
+                            : ("Cannot send (" + failCode + ")");
+                    FileLog.e("kgram voice send blocked peer=" + peer + " " + userMsg);
+                    mo.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+                    NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.messageSendError, localId);
+                    try {
+                        Toast.makeText(ctx, userMsg, Toast.LENGTH_LONG).show();
+                    } catch (Throwable ignore) {
+                    }
+                }));
+                return;
+            }
+            doSend.run();
+        });
+        return true;
+    }
+
     private static void handleSendTextResult(int account, Context ctx, String me, String peer, String groupID,
                                              long dialogId, boolean isGroup, int localId, String clientMsgID,
                                              String textMsg, TLRPC.TL_message local,
@@ -1611,6 +1771,54 @@ public final class KgramTgBridge {
         return null;
     }
 
+    private static boolean isVoiceMessage(OpenIMImClient.ChatMessage m) {
+        if (m == null) return false;
+        if (KgramMediaPolicy.isVoice(m.contentType)) return true;
+        return m.voiceUrl != null && m.voiceUrl.length() > 0;
+    }
+
+    private static String voiceUrlOf(OpenIMImClient.ChatMessage m) {
+        if (m == null) return null;
+        if (m.voiceUrl != null && m.voiceUrl.length() > 0) return m.voiceUrl;
+        if (m.contentJson != null && m.contentJson.length() > 0 && KgramMediaPolicy.isVoice(m.contentType)) {
+            return KgramMediaPolicy.parseVoice(m.contentJson).url;
+        }
+        return null;
+    }
+
+    /**
+     * Attach a Telegram voice-note document (TL_messageMediaDocument + voice audio attribute)
+     * for an OpenIM SoundElem. The audio itself is fetched by {@link #scheduleVoiceDownloadTl}.
+     */
+    private static void attachVoiceMedia(TLRPC.TL_message msg, String url, long durationSec, long size, String soundType) {
+        if (msg == null) {
+            return;
+        }
+        msg.message = "";
+        String key = url != null && url.length() > 0 ? url : ("voice_" + msg.id);
+        TLRPC.TL_document doc = new TLRPC.TL_document();
+        doc.id = Math.abs((long) key.hashCode());
+        if (doc.id == 0) doc.id = 1;
+        doc.dc_id = Integer.MIN_VALUE;
+        doc.date = msg.date;
+        doc.mime_type = KgramMediaPolicy.voiceMimeType(soundType, url);
+        doc.size = size > 0 ? size : 0;
+        doc.file_reference = new byte[0];
+        TLRPC.TL_documentAttributeAudio audio = new TLRPC.TL_documentAttributeAudio();
+        audio.voice = true;
+        audio.duration = durationSec > 0 ? (double) durationSec : 0;
+        doc.attributes.add(audio);
+        TLRPC.TL_documentAttributeFilename fn = new TLRPC.TL_documentAttributeFilename();
+        fn.file_name = "voice_" + doc.id + KgramMediaPolicy.voiceFileExtension(soundType, url);
+        doc.attributes.add(fn);
+        TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
+        media.document = doc;
+        media.voice = true;
+        media.flags |= 1; // document present
+        msg.media = media;
+        msg.flags |= TLRPC.MESSAGE_FLAG_HAS_MEDIA;
+    }
+
     private static void attachPictureMedia(TLRPC.TL_message msg, String url, int w, int h) {
         if (msg == null || url == null || url.length() == 0) {
             return;
@@ -1652,7 +1860,9 @@ public final class KgramTgBridge {
                                                         boolean group, OpenIMImClient.ChatMessage m,
                                                         int id, boolean out, boolean outUnread) {
         String text = m != null && m.text != null ? m.text : "";
-        if (isPictureMessage(m)) {
+        if (isVoiceMessage(m)) {
+            text = "";
+        } else if (isPictureMessage(m)) {
             text = KgramMediaPolicy.PICTURE_PLACEHOLDER;
         }
         TLRPC.TL_message msg;
@@ -1663,7 +1873,13 @@ public final class KgramTgBridge {
             msg = buildMessage(me, peerOrGroupId, text,
                     m != null ? m.sendTime : System.currentTimeMillis(), id, out, false, outUnread);
         }
-        if (isPictureMessage(m)) {
+        if (isVoiceMessage(m)) {
+            String url = voiceUrlOf(m);
+            attachVoiceMedia(msg, url,
+                    m != null ? m.voiceDurationSec : 0,
+                    m != null ? m.voiceSize : 0,
+                    m != null ? m.voiceType : null);
+        } else if (isPictureMessage(m)) {
             String url = pictureUrlOf(m);
             attachPictureMedia(msg, url,
                     m != null ? m.pictureWidth : 0, m != null ? m.pictureHeight : 0);
@@ -1680,12 +1896,69 @@ public final class KgramTgBridge {
                                                               boolean out, boolean outUnread) {
         TLRPC.TL_message msg = buildFromChatMessage(account, me, peerOrGroupId, dialogId, group, m, id, out, outUnread);
         MessageObject mo = new MessageObject(account, msg, true, false);
+        if (isVoiceMessage(m)) {
+            String vurl = voiceUrlOf(m);
+            if (vurl != null && (vurl.startsWith("http://") || vurl.startsWith("https://"))) {
+                scheduleVoiceDownloadTl(account, msg, vurl, mo);
+            }
+            return mo;
+        }
         String url = pictureUrlOf(m);
         if (url != null && url.length() > 0 && msg.media instanceof TLRPC.TL_messageMediaPhoto) {
             // Re-bind MessageObject flags when download finishes.
             schedulePictureDownload(account, mo, url);
         }
         return mo;
+    }
+
+    /** Download an OpenIM voice URL into the FileLoader document path, then mark it playable. */
+    private static void scheduleVoiceDownloadTl(int account, TLRPC.TL_message msg, String url, MessageObject mo) {
+        if (msg == null || url == null || url.length() == 0) {
+            return;
+        }
+        if (!(url.startsWith("http://") || url.startsWith("https://"))) {
+            return;
+        }
+        Utilities.globalQueue.postRunnable(() -> {
+            try {
+                File dest = FileLoader.getInstance(account).getPathToMessage(msg);
+                if (dest == null || dest.getPath() == null || dest.getPath().length() == 0) {
+                    return;
+                }
+                if (!dest.exists() || dest.length() == 0) {
+                    File parent = dest.getParentFile();
+                    if (parent != null && !parent.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        parent.mkdirs();
+                    }
+                    if (!downloadUrlToFile(url, dest)) {
+                        FileLog.e("kgram voice download fail " + url);
+                        return;
+                    }
+                }
+                final String path = dest.getAbsolutePath();
+                AndroidUtilities.runOnUIThread(() -> {
+                    try {
+                        msg.attachPath = path;
+                        if (mo != null) {
+                            mo.attachPathExists = true;
+                            mo.mediaExists = true;
+                            mo.checkMediaExistance();
+                            ArrayList<MessageObject> arr = new ArrayList<>();
+                            arr.add(mo);
+                            NotificationCenter.getInstance(account).postNotificationName(
+                                    NotificationCenter.replaceMessagesObjects, mo.getDialogId(), arr, false);
+                        }
+                        NotificationCenter.getInstance(account).postNotificationName(
+                                NotificationCenter.updateMessageMedia, msg);
+                    } catch (Throwable t) {
+                        FileLog.e(t);
+                    }
+                });
+            } catch (Throwable t) {
+                FileLog.e(t);
+            }
+        });
     }
 
     private static void schedulePictureDownload(int account, MessageObject mo, String url) {
@@ -2057,7 +2330,19 @@ public final class KgramTgBridge {
                     cm.contentType = pm.contentType;
                     cm.seq = pm.seq;
                     cm.sendTime = pm.bestSendTimeMs();
-                    if (KgramMediaPolicy.isPicture(pm.contentType) || KgramMediaPolicy.looksLikePictureJson(pm.content)) {
+                    if (KgramMediaPolicy.isVoice(pm.contentType)
+                            || (pm.contentType != OpenIMProtoLite.CONTENT_TEXT
+                                && !KgramMediaPolicy.isPicture(pm.contentType)
+                                && KgramMediaPolicy.looksLikeVoiceJson(pm.content))) {
+                        cm.contentType = OpenIMProtoLite.CONTENT_VOICE;
+                        cm.contentJson = pm.content;
+                        KgramMediaPolicy.Voice v = KgramMediaPolicy.parseVoice(pm.content);
+                        cm.voiceUrl = v.url;
+                        cm.voiceDurationSec = v.durationSec;
+                        cm.voiceSize = v.dataSize;
+                        cm.voiceType = v.soundType;
+                        cm.text = KgramMediaPolicy.VOICE_PLACEHOLDER;
+                    } else if (KgramMediaPolicy.isPicture(pm.contentType) || KgramMediaPolicy.looksLikePictureJson(pm.content)) {
                         cm.contentType = OpenIMProtoLite.CONTENT_PICTURE;
                         cm.contentJson = pm.content;
                         KgramMediaPolicy.Picture pic = KgramMediaPolicy.parsePicture(pm.content);
