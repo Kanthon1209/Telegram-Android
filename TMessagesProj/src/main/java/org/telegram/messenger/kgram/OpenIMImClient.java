@@ -815,6 +815,9 @@ public final class OpenIMImClient {
             sendID = "";
         }
         OpenIMWebSocket ws = OpenIMWebSocket.getInstance();
+        // If the live WS session belongs to another user, restart it as sendID before sending
+        // (c76fc756). Only when sendID is given: legacy callers pass null and reuse the session.
+        restartWebSocketIfUserMismatch(ws, sendID);
         if (!ws.isConnected()) {
             if (sendID.length() == 0) {
                 return new ApiResult<>(-1, "sendID required to start websocket", "", null, null);
@@ -840,6 +843,21 @@ public final class OpenIMImClient {
         return new ApiResult<>(sr.errCode, sr.errMsg, "", data, data.toString());
     }
 
+    /**
+     * Ported from c76fc756 (feat/android-use-kgram-gateway): if the current WS session is
+     * authenticated as a different user than {@code sendID}, stop it so the caller reconnects
+     * as {@code sendID}. No-op when sendID is empty or no session user is known.
+     */
+    private static void restartWebSocketIfUserMismatch(OpenIMWebSocket ws, String sendID) {
+        if (sendID == null || sendID.length() == 0) {
+            return;
+        }
+        String wsUser = ws.getUserID();
+        if (wsUser != null && wsUser.length() > 0 && !wsUser.equals(sendID)) {
+            ws.stop();
+        }
+    }
+
     public static void sendGroupTextAsync(String imToken, String sendID, String groupID, String senderNickname,
                                           String text, String clientMsgID, Callback<JSONObject> cb) {
         EXEC.execute(() -> {
@@ -860,6 +878,7 @@ public final class OpenIMImClient {
             return new ApiResult<>(-1, "sendID required", "", null, null);
         }
         OpenIMWebSocket ws = OpenIMWebSocket.getInstance();
+        restartWebSocketIfUserMismatch(ws, sendID);
         if (!ws.isConnected()) {
             ws.start(sendID, imToken);
             for (int i = 0; i < 50 && !ws.isConnected(); i++) {

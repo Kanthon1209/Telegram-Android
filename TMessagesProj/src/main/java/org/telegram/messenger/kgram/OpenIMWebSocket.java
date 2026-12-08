@@ -98,12 +98,12 @@ public final class OpenIMWebSocket {
                 return;
             }
             try {
-                WebSocket ws;
                 synchronized (lock) {
-                    ws = socket;
-                }
-                if (ws != null && ws.isOpen()) {
-                    ws.sendText("{\"type\":\"ping\"}");
+                    WebSocket ws = socket;
+                    if (ws != null && ws.isOpen()) {
+                        // nv-websocket is not multi-writer safe; share lock with sendTextMessage.
+                        ws.sendText("{\"type\":\"ping\"}");
+                    }
                 }
             } catch (Throwable t) {
                 elog("ping failed", t);
@@ -185,6 +185,13 @@ public final class OpenIMWebSocket {
     public boolean isConnected() {
         synchronized (lock) {
             return socket != null && socket.isOpen();
+        }
+    }
+
+    /** Authenticated OpenIM userID for the current WS session, or null. */
+    public String getUserID() {
+        synchronized (lock) {
+            return userID;
         }
     }
 
@@ -293,7 +300,13 @@ public final class OpenIMWebSocket {
         PendingSend pending = new PendingSend();
         pendingSends.put(msgIncr, pending);
         try {
-            ws.sendText(frame.toString());
+            synchronized (lock) {
+                if (socket != ws || !ws.isOpen()) {
+                    pendingSends.remove(msgIncr);
+                    return new SendResult(-1, "websocket not connected", null);
+                }
+                ws.sendText(frame.toString());
+            }
         } catch (Throwable t) {
             pendingSends.remove(msgIncr);
             return new SendResult(-1, "ws send failed: " + t.getMessage(), null);
