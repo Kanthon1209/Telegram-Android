@@ -5,7 +5,8 @@ import org.json.JSONObject;
 import java.util.UUID;
 
 /**
- * OpenIM non-text media helpers (kgram #7). Picture contentType=102 / PictureElem JSON.
+ * OpenIM non-text media helpers. Picture contentType=102 / PictureElem JSON (kgram #7);
+ * voice / sound contentType=103 / SoundElem JSON.
  * Pure logic — unit-tested without Android runtime.
  */
 public final class KgramMediaPolicy {
@@ -13,6 +14,9 @@ public final class KgramMediaPolicy {
 
     public static final int CONTENT_PICTURE = 102;
     public static final String PICTURE_PLACEHOLDER = "[图片]";
+
+    public static final int CONTENT_VOICE = 103;
+    public static final String VOICE_PLACEHOLDER = "[语音]";
 
     public static final class Picture {
         public String url;
@@ -102,6 +106,9 @@ public final class KgramMediaPolicy {
     }
 
     public static String displayText(int contentType, String textOrContent) {
+        if (isVoice(contentType) || looksLikeVoiceJson(textOrContent)) {
+            return VOICE_PLACEHOLDER;
+        }
         if (isPicture(contentType) || looksLikePictureJson(textOrContent)) {
             return PICTURE_PLACEHOLDER;
         }
@@ -143,6 +150,144 @@ public final class KgramMediaPolicy {
                     + "\"snapshotPicture\":{\"url\":\"" + url.replace("\"", "") + "\",\"width\":"
                     + width + ",\"height\":" + height + ",\"type\":\"" + mimeType + "\",\"size\":" + size + "\"}}";
         }
+    }
+
+
+    public static final class Voice {
+        public String url;
+        public long durationSec;
+        public long dataSize;
+        public String soundType;
+        public String uuid;
+        public String soundPath;
+
+        public boolean ok() {
+            return url != null && url.length() > 0;
+        }
+    }
+
+    public static boolean isVoice(int contentType) {
+        return contentType == CONTENT_VOICE || contentType == OpenIMProtoLite.CONTENT_VOICE;
+    }
+
+    /**
+     * Heuristic for pushes that lost contentType: SoundElem has sourceUrl/soundPath
+     * and never the picture keys.
+     */
+    public static boolean looksLikeVoiceJson(String contentJson) {
+        if (contentJson == null || contentJson.length() == 0) {
+            return false;
+        }
+        String s = contentJson;
+        if (looksLikePictureJson(s)) {
+            return false;
+        }
+        return s.contains("\"sourceUrl\"") || s.contains("\"soundPath\"") || s.contains("\"soundType\"");
+    }
+
+    public static Voice parseVoice(String contentJson) {
+        Voice v = new Voice();
+        if (contentJson == null || contentJson.length() == 0) {
+            return v;
+        }
+        try {
+            String json = contentJson.trim();
+            if (!json.startsWith("{")) {
+                if (json.startsWith("http://") || json.startsWith("https://")) {
+                    v.url = json;
+                }
+                return v;
+            }
+            JSONObject root = new JSONObject(json);
+            // Wrapped {"content":"{...SoundElem...}"} or {"soundElem":{...}} — unwrap once.
+            if (!root.has("sourceUrl") && !root.has("soundPath")) {
+                JSONObject inner = root.optJSONObject("soundElem");
+                if (inner == null) {
+                    String cs = root.optString("content", "");
+                    if (cs != null && cs.trim().startsWith("{")) {
+                        inner = new JSONObject(cs);
+                    }
+                }
+                if (inner != null) {
+                    root = inner;
+                }
+            }
+            v.url = nonEmpty(root.optString("sourceUrl", null));
+            if (v.url == null) v.url = nonEmpty(root.optString("SourceUrl", null));
+            v.soundPath = nonEmpty(root.optString("soundPath", null));
+            v.durationSec = root.optLong("duration", 0);
+            v.dataSize = root.optLong("dataSize", 0);
+            v.soundType = nonEmpty(root.optString("soundType", null));
+            v.uuid = nonEmpty(root.optString("uuid", null));
+        } catch (Exception ignore) {
+            // leave empty
+        }
+        return v;
+    }
+
+    /**
+     * Build OpenIM SoundElem JSON for WSS content field (contentType=103).
+     * duration is in seconds (OpenIM client SDK convention).
+     */
+    public static String buildVoiceContentJson(String url, long durationSec, long dataSize, String soundType) {
+        if (url == null) url = "";
+        if (durationSec < 0) durationSec = 0;
+        if (dataSize < 0) dataSize = 0;
+        if (soundType == null || soundType.length() == 0) soundType = "ogg";
+        try {
+            JSONObject root = new JSONObject();
+            root.put("uuid", UUID.randomUUID().toString());
+            root.put("soundPath", "");
+            root.put("sourceUrl", url);
+            root.put("dataSize", dataSize);
+            root.put("duration", durationSec);
+            root.put("soundType", soundType);
+            return root.toString();
+        } catch (Exception e) {
+            return "{\"uuid\":\"\",\"soundPath\":\"\",\"sourceUrl\":\"" + url.replace("\"", "")
+                    + "\",\"dataSize\":" + dataSize + ",\"duration\":" + durationSec
+                    + ",\"soundType\":\"" + soundType.replace("\"", "") + "\"}";
+        }
+    }
+
+    /** Telegram records voice notes as Ogg/Opus; map file extension to a soundType / MIME. */
+    public static String soundTypeForPath(String path) {
+        String p = path != null ? path.toLowerCase(java.util.Locale.ROOT) : "";
+        if (p.endsWith(".m4a") || p.endsWith(".mp4") || p.endsWith(".aac")) return "audio/mp4";
+        if (p.endsWith(".mp3")) return "audio/mpeg";
+        if (p.endsWith(".wav")) return "audio/wav";
+        if (p.endsWith(".amr")) return "audio/amr";
+        return "audio/ogg";
+    }
+
+    /** File extension (with dot) Telegram's FileLoader should use for this voice file. */
+    public static String voiceFileExtension(String soundType, String url) {
+        String t = ((soundType != null ? soundType : "") + " " + (url != null ? url : "")).toLowerCase(java.util.Locale.ROOT);
+        int q = t.indexOf('?');
+        if (q > 0) t = t.substring(0, q);
+        if (t.contains("mp4") || t.contains("m4a") || t.contains("aac")) return ".m4a";
+        if (t.contains("mpeg") || t.contains("mp3")) return ".mp3";
+        if (t.contains("wav")) return ".wav";
+        if (t.contains("amr")) return ".amr";
+        return ".ogg";
+    }
+
+    public static String voiceMimeType(String soundType, String url) {
+        String ext = voiceFileExtension(soundType, url);
+        switch (ext) {
+            case ".m4a": return "audio/mp4";
+            case ".mp3": return "audio/mpeg";
+            case ".wav": return "audio/wav";
+            case ".amr": return "audio/amr";
+            default: return "audio/ogg";
+        }
+    }
+
+    /** Milliseconds of recorded audio → whole seconds for SoundElem (round, min 1 for non-empty). */
+    public static long durationMsToSec(long ms) {
+        if (ms <= 0) return 0;
+        long sec = Math.round(ms / 1000.0);
+        return sec <= 0 ? 1 : sec;
     }
 
     public static boolean maySendPicture(boolean mutualFriends) {

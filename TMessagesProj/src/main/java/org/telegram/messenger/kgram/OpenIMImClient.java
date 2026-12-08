@@ -132,8 +132,14 @@ public final class OpenIMImClient {
         public String pictureUrl;
         public int pictureWidth;
         public int pictureHeight;
-        /** Raw PictureElem / content JSON when non-text. */
+        /** Raw PictureElem / SoundElem / content JSON when non-text. */
         public String contentJson;
+        /** OpenIM voice URL (contentType=103); null otherwise. */
+        public String voiceUrl;
+        /** Voice duration in seconds. */
+        public long voiceDurationSec;
+        public long voiceSize;
+        public String voiceType;
     }
 
     /** pull_msg_by_seq window + pagination metadata (skip non-text holes). */
@@ -333,11 +339,15 @@ public final class OpenIMImClient {
             return;
         }
         int ct = lm.optInt("contentType", OpenIMProtoLite.CONTENT_TEXT);
-        if (KgramMediaPolicy.isPicture(ct)) {
+        if (KgramMediaPolicy.isVoice(ct)) {
+            c.latestMsgContent = KgramMediaPolicy.VOICE_PLACEHOLDER;
+        } else if (KgramMediaPolicy.isPicture(ct)) {
             c.latestMsgContent = KgramMediaPolicy.PICTURE_PLACEHOLDER;
         } else {
             String extracted = extractText(lm);
-            if (KgramMediaPolicy.looksLikePictureJson(extracted)) {
+            if (KgramMediaPolicy.looksLikeVoiceJson(extracted)) {
+                c.latestMsgContent = KgramMediaPolicy.VOICE_PLACEHOLDER;
+            } else if (KgramMediaPolicy.looksLikePictureJson(extracted)) {
                 c.latestMsgContent = KgramMediaPolicy.PICTURE_PLACEHOLDER;
             } else {
                 c.latestMsgContent = extracted;
@@ -757,8 +767,9 @@ public final class OpenIMImClient {
                             JSONObject o = arr.getJSONObject(i);
                             int contentType = o.optInt("contentType");
                             boolean picture = KgramMediaPolicy.isPicture(contentType);
-                            if (contentType != OpenIMProtoLite.CONTENT_TEXT && !picture) {
-                                // Keep skipping other non-text for now (voice/video/file…); holes still page.
+                            boolean voice = KgramMediaPolicy.isVoice(contentType);
+                            if (contentType != OpenIMProtoLite.CONTENT_TEXT && !picture && !voice) {
+                                // Keep skipping other non-text for now (video/file…); holes still page.
                                 continue;
                             }
                             ChatMessage m = new ChatMessage();
@@ -775,7 +786,16 @@ public final class OpenIMImClient {
                             }
                             m.contentType = contentType;
                             m.seq = o.optLong("seq");
-                            if (picture) {
+                            if (voice) {
+                                String rawContent = extractPullRawContent(o.opt("content"));
+                                m.contentJson = rawContent;
+                                KgramMediaPolicy.Voice v = KgramMediaPolicy.parseVoice(rawContent);
+                                m.voiceUrl = v.url;
+                                m.voiceDurationSec = v.durationSec;
+                                m.voiceSize = v.dataSize;
+                                m.voiceType = v.soundType;
+                                m.text = KgramMediaPolicy.VOICE_PLACEHOLDER;
+                            } else if (picture) {
                                 String rawContent = extractPullRawContent(o.opt("content"));
                                 m.contentJson = rawContent;
                                 KgramMediaPolicy.Picture pic = KgramMediaPolicy.parsePicture(rawContent);
@@ -1019,6 +1039,100 @@ public final class OpenIMImClient {
         } catch (Exception ignore) {
         }
         return new ApiResult<>(sr.errCode, sr.errMsg, "", data, data.toString());
+    }
+
+    public static void sendVoiceAsync(String imToken, String sendID, String recvID, String groupID,
+                                      String senderNickname, String soundContentJson,
+                                      String clientMsgID, Callback<JSONObject> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(sendVoice(imToken, sendID, recvID, groupID, senderNickname, soundContentJson, clientMsgID));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
+            }
+        });
+    }
+
+    /**
+     * Send voice MsgData via official OpenIM WSS uplink (reqIdentifier=1003, contentType=103).
+     * Does not call admin send_msg. Group when groupID non-empty (sessionType=3).
+     */
+    public static ApiResult<JSONObject> sendVoice(String imToken, String sendID, String recvID, String groupID,
+                                                  String senderNickname, String soundContentJson,
+                                                  String clientMsgID) throws Exception {
+        if (clientMsgID == null || clientMsgID.length() == 0) {
+            clientMsgID = UUID.randomUUID().toString();
+        }
+        if (sendID == null || sendID.length() == 0) {
+            return new ApiResult<>(-1, "sendID required", "", null, null);
+        }
+        boolean group = groupID != null && groupID.length() > 0;
+        if (!group && (recvID == null || recvID.length() == 0)) {
+            return new ApiResult<>(1001, "recvID required", "", null, null);
+        }
+        if (soundContentJson == null || soundContentJson.length() == 0) {
+            return new ApiResult<>(1001, "voice content required", "", null, null);
+        }
+        OpenIMWebSocket ws = OpenIMWebSocket.getInstance();
+        restartWebSocketIfUserMismatch(ws, sendID);
+        if (!ws.isConnected()) {
+            ws.start(sendID, imToken);
+            for (int i = 0; i < 50 && !ws.isConnected(); i++) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        OpenIMWebSocket.SendResult sr = ws.sendVoiceMessage(group ? "" : recvID, group ? groupID : null,
+                group ? OpenIMProtoLite.SESSION_GROUP : OpenIMProtoLite.SESSION_SINGLE,
+                senderNickname, soundContentJson, clientMsgID, 0);
+        JSONObject data = sr.data != null ? sr.data : new JSONObject();
+        try {
+            if (!data.has("clientMsgID") || data.optString("clientMsgID").length() == 0) {
+                data.put("clientMsgID", clientMsgID);
+            }
+        } catch (Exception ignore) {
+        }
+        return new ApiResult<>(sr.errCode, sr.errMsg, "", data, data.toString());
+    }
+
+    /**
+     * Upload a voice file (Telegram voice notes are Ogg/Opus) to OpenIM object storage.
+     * Same /object/* flow as pictures, with an audio content type.
+     */
+    public static ApiResult<String> uploadVoice(File file, String objectName, String contentType, String imToken) throws Exception {
+        if (file == null || !file.exists() || file.length() <= 0) {
+            return new ApiResult<>(-1, "missing file", "", null, null);
+        }
+        String name = objectName;
+        if (name == null || name.length() == 0) {
+            name = "chat/voice_" + System.currentTimeMillis() + ".ogg";
+        }
+        if (contentType == null || contentType.length() == 0) {
+            contentType = "audio/ogg";
+        }
+        ApiResult<String> form = uploadViaFormData(file, name, contentType, imToken);
+        if (form.ok() && form.data != null && form.data.length() > 0) {
+            return form;
+        }
+        ApiResult<String> multi = uploadViaMultipart(file, name, contentType, imToken);
+        if (multi.ok()) {
+            return multi;
+        }
+        return form.errCode != 0 ? form : multi;
+    }
+
+    public static void uploadVoiceAsync(File file, String objectName, String contentType, String imToken, Callback<String> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(uploadVoice(file, objectName, contentType, imToken));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
+            }
+        });
     }
 
     /**

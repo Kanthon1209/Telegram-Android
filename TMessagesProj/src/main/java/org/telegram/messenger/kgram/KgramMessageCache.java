@@ -65,6 +65,10 @@ public final class KgramMessageCache {
                 o.put("pictureWidth", m.pictureWidth);
                 o.put("pictureHeight", m.pictureHeight);
                 o.put("contentJson", nullToEmpty(m.contentJson));
+                o.put("voiceUrl", nullToEmpty(m.voiceUrl));
+                o.put("voiceDurationSec", m.voiceDurationSec);
+                o.put("voiceSize", m.voiceSize);
+                o.put("voiceType", nullToEmpty(m.voiceType));
                 arr.put(o);
             }
             JSONObject root = new JSONObject();
@@ -164,6 +168,10 @@ public final class KgramMessageCache {
                 m.pictureWidth = o.optInt("pictureWidth", 0);
                 m.pictureHeight = o.optInt("pictureHeight", 0);
                 m.contentJson = emptyToNull(o.optString("contentJson", null));
+                m.voiceUrl = emptyToNull(o.optString("voiceUrl", null));
+                m.voiceDurationSec = o.optLong("voiceDurationSec", 0);
+                m.voiceSize = o.optLong("voiceSize", 0);
+                m.voiceType = emptyToNull(o.optString("voiceType", null));
                 out.add(m);
             }
             return out;
@@ -191,6 +199,10 @@ public final class KgramMessageCache {
         id.pictureWidth = m.pictureWidth;
         id.pictureHeight = m.pictureHeight;
         id.contentJson = m.contentJson;
+        id.voiceUrl = m.voiceUrl;
+        id.voiceDurationSec = m.voiceDurationSec;
+        id.voiceSize = m.voiceSize;
+        id.voiceType = m.voiceType;
         return id;
     }
 
@@ -212,6 +224,10 @@ public final class KgramMessageCache {
         m.pictureWidth = id.pictureWidth;
         m.pictureHeight = id.pictureHeight;
         m.contentJson = id.contentJson;
+        m.voiceUrl = id.voiceUrl;
+        m.voiceDurationSec = id.voiceDurationSec;
+        m.voiceSize = id.voiceSize;
+        m.voiceType = id.voiceType;
         return m;
     }
 
