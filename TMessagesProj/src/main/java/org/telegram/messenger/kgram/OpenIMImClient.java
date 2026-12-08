@@ -418,7 +418,7 @@ public final class OpenIMImClient {
             c.conversationID = o.optString("conversationID");
             c.userID = o.optString("userID");
             c.showName = o.optString("showName");
-            c.faceURL = o.optString("faceURL");
+            c.faceURL = KgramObjectUrlPolicy.rewrite(o.optString("faceURL"));
             c.unreadCount = o.optInt("unreadCount");
             c.latestMsgSendTime = o.optLong("latestMsgSendTime");
             c.latestMsgSeq = o.optLong("maxSeq");
@@ -462,7 +462,7 @@ public final class OpenIMImClient {
                     c.conversationID = o.optString("conversationID");
                     c.userID = o.optString("userID");
                     c.showName = o.optString("showName");
-                    c.faceURL = o.optString("faceURL");
+                    c.faceURL = KgramObjectUrlPolicy.rewrite(o.optString("faceURL"));
                     c.unreadCount = o.optInt("unreadCount");
                     c.latestMsgSendTime = o.optLong("latestMsgSendTime");
                     if (c.latestMsgSendTime <= 0) {
@@ -520,7 +520,7 @@ public final class OpenIMImClient {
                     if (fu != null) {
                         f.userID = fu.optString("userID");
                         f.nickname = fu.optString("nickname");
-                        f.faceURL = fu.optString("faceURL");
+                        f.faceURL = KgramObjectUrlPolicy.rewrite(fu.optString("faceURL"));
                     }
                     list.add(f);
                 }
@@ -782,7 +782,7 @@ public final class OpenIMImClient {
                                 if (!pic.ok() && KgramMediaPolicy.looksLikePictureJson(rawContent) == false) {
                                     // content may already be plain URL
                                     if (rawContent != null && (rawContent.startsWith("http://") || rawContent.startsWith("https://"))) {
-                                        pic.url = rawContent;
+                                        pic.url = KgramObjectUrlPolicy.rewrite(rawContent);
                                     }
                                 }
                                 m.pictureUrl = pic.bestUrl();
@@ -1144,7 +1144,7 @@ public final class OpenIMImClient {
                     UserInfo u = new UserInfo();
                     u.userID = o.optString("userID");
                     u.nickname = o.optString("nickname");
-                    u.faceURL = o.optString("faceURL");
+                    u.faceURL = KgramObjectUrlPolicy.rewrite(o.optString("faceURL"));
                     list.add(u);
                 }
             }
@@ -1327,7 +1327,7 @@ public final class OpenIMImClient {
         GroupInfo g = new GroupInfo();
         g.groupID = o.optString("groupID");
         g.groupName = o.optString("groupName");
-        g.faceURL = o.optString("faceURL");
+        g.faceURL = KgramObjectUrlPolicy.rewrite(o.optString("faceURL"));
         g.ownerUserID = o.optString("ownerUserID");
         g.memberCount = o.optInt("memberCount");
         g.groupType = o.optInt("groupType");
@@ -1391,7 +1391,7 @@ public final class OpenIMImClient {
             return new ApiResult<>(init.errCode, init.errMsg, init.errDlt, null, init.raw);
         }
         String id = init.data.optString("id");
-        String uploadUrl = init.data.optString("url");
+        String uploadUrl = KgramObjectUrlPolicy.rewrite(init.data.optString("url"));
         String fileField = init.data.optString("file", "file");
         JSONObject formData = init.data.optJSONObject("formData");
         if (uploadUrl == null || uploadUrl.length() == 0) {
@@ -1450,7 +1450,7 @@ public final class OpenIMImClient {
         if (done.errCode != 0 || done.data == null) {
             return new ApiResult<>(done.errCode, done.errMsg, done.errDlt, null, done.raw);
         }
-        String url = done.data.optString("url");
+        String url = KgramObjectUrlPolicy.rewrite(done.data.optString("url"));
         return new ApiResult<>(0, "", "", url, done.raw);
     }
 
@@ -1480,7 +1480,7 @@ public final class OpenIMImClient {
         if (init.errCode != 0 || init.data == null) {
             return new ApiResult<>(init.errCode, init.errMsg, init.errDlt, null, init.raw);
         }
-        String existing = init.data.optString("url");
+        String existing = KgramObjectUrlPolicy.rewrite(init.data.optString("url"));
         JSONObject upload = init.data.optJSONObject("upload");
         if (upload == null) {
             return new ApiResult<>(0, "", "", existing, init.raw);
@@ -1519,6 +1519,7 @@ public final class OpenIMImClient {
         if (putUrl == null || putUrl.length() == 0) {
             return new ApiResult<>(-1, "no put url", "", null, init.raw);
         }
+        putUrl = KgramObjectUrlPolicy.rewrite(putUrl);
         HttpURLConnection put = null;
         try {
             put = (HttpURLConnection) new URL(putUrl).openConnection();
@@ -1553,7 +1554,7 @@ public final class OpenIMImClient {
         if (done.errCode != 0 || done.data == null) {
             return new ApiResult<>(done.errCode, done.errMsg, done.errDlt, null, done.raw);
         }
-        return new ApiResult<>(0, "", "", done.data.optString("url"), done.raw);
+        return new ApiResult<>(0, "", "", KgramObjectUrlPolicy.rewrite(done.data.optString("url")), done.raw);
     }
 
     private static void writeFormField(OutputStream os, String boundary, String name, String value) throws Exception {

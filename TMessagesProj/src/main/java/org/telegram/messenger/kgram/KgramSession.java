@@ -47,7 +47,10 @@ public final class KgramSession {
 
     public static String faceURL(Context ctx) {
         String u = prefs(ctx).getString("faceURL", "");
-        return u != null ? u : "";
+        if (u == null) return "";
+        // Older installs may have persisted a loopback object URL; rewrite on read.
+        String r = KgramObjectUrlPolicy.rewrite(u);
+        return r != null ? r : "";
     }
 
     public static void updateNickname(Context ctx, String nickname) {
