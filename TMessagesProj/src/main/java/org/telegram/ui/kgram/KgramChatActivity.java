@@ -263,19 +263,38 @@ public class KgramChatActivity extends FragmentActivity {
         if (actionBar != null) {
             actionBar.setSubtitle("sending…");
         }
-        OpenIMImClient.sendTextAsync(KgramSession.imToken(this), myId, peerId, myNick, text, result -> AndroidUtilities.runOnUIThread(() -> {
-            if (!result.ok()) {
-                if (actionBar != null) {
-                    actionBar.setSubtitle("send failed");
-                }
-                Toast.makeText(this, "Send failed " + result.errCode, Toast.LENGTH_SHORT).show();
-                FileLog.e("kgram send " + result.errCode + " " + result.errMsg + " " + result.errDlt);
+        final String token = KgramSession.imToken(this);
+        // friendVerify: only send when already mutual friends. Friend request is a side-effect.
+        OpenIMImClient.isFriendAsync(myId, peerId, token, friendRes -> AndroidUtilities.runOnUIThread(() -> {
+            boolean mutual = friendRes != null && friendRes.ok() && friendRes.data != null
+                    && org.telegram.messenger.kgram.KgramSendPolicy.mayAttemptTextSend(friendRes.data.mutual());
+            if (!mutual) {
+                OpenIMImClient.requestFriendAsync(peerId, token, reqRes -> AndroidUtilities.runOnUIThread(() -> {
+                    boolean requested = reqRes != null && reqRes.ok();
+                    String msg = org.telegram.messenger.kgram.KgramSendPolicy.notFriendUserMessage(requested);
+                    if (actionBar != null) {
+                        actionBar.setSubtitle("not friends");
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                    FileLog.e("kgram send blocked " + msg);
+                }));
                 return;
             }
-            if (actionBar != null) {
-                actionBar.setSubtitle(peerId);
-            }
-            reload(true);
+            OpenIMImClient.sendTextAsync(token, myId, peerId, myNick, text, result -> AndroidUtilities.runOnUIThread(() -> {
+                if (!result.ok()) {
+                    if (actionBar != null) {
+                        actionBar.setSubtitle("send failed");
+                    }
+                    String msg = org.telegram.messenger.kgram.KgramSendPolicy.describeSendFailure(result.errCode);
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                    FileLog.e("kgram send " + result.errCode + " " + result.errMsg + " " + result.errDlt);
+                    return;
+                }
+                if (actionBar != null) {
+                    actionBar.setSubtitle(peerId);
+                }
+                reload(true);
+            }));
         }));
     }
 

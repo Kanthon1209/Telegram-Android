@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
-JAVA_HOME="${JAVA_HOME:-/home/box/jdk/jdk-17.0.13+11}"
+JAVA_HOME="${JAVA_HOME:-/home/box/jdk/jdk-17.0.21+9}"
 export PATH="$JAVA_HOME/bin:$PATH"
 OUT="$ROOT/kgram-auth-tests/out"
 rm -rf "$OUT"
