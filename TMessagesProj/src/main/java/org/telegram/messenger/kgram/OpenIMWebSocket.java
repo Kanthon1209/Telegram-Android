@@ -254,6 +254,89 @@ public final class OpenIMWebSocket {
         return sendTextMessage(recvID, null, OpenIMProtoLite.SESSION_SINGLE, senderNickname, text, clientMsgID, timeoutMs);
     }
 
+    public SendResult sendPictureMessage(String recvID, String senderNickname, String pictureContentJson,
+                                         String clientMsgID) {
+        return sendPictureMessage(recvID, null, OpenIMProtoLite.SESSION_SINGLE, senderNickname,
+                pictureContentJson, clientMsgID, DEFAULT_SEND_TIMEOUT_MS);
+    }
+
+    public SendResult sendGroupPictureMessage(String groupID, String senderNickname, String pictureContentJson,
+                                              String clientMsgID) {
+        return sendPictureMessage("", groupID, OpenIMProtoLite.SESSION_GROUP, senderNickname,
+                pictureContentJson, clientMsgID, DEFAULT_SEND_TIMEOUT_MS);
+    }
+
+    public SendResult sendPictureMessage(String recvID, String groupID, int sessionType,
+                                         String senderNickname, String pictureContentJson,
+                                         String clientMsgID, long timeoutMs) {
+        final String uid;
+        final WebSocket ws;
+        synchronized (lock) {
+            uid = userID;
+            ws = socket;
+        }
+        if (uid == null || uid.length() == 0) {
+            return new SendResult(-1, "websocket not started", null);
+        }
+        if (ws == null || !ws.isOpen()) {
+            return new SendResult(-1, "websocket not connected", null);
+        }
+        boolean group = sessionType == OpenIMProtoLite.SESSION_GROUP || sessionType == OpenIMProtoLite.SESSION_WRITE_GROUP;
+        if (group) {
+            if (groupID == null || groupID.length() == 0 || pictureContentJson == null) {
+                return new SendResult(1001, "groupID and picture are required", null);
+            }
+        } else if (recvID == null || recvID.length() == 0 || pictureContentJson == null) {
+            return new SendResult(1001, "recvID and picture are required", null);
+        }
+        if (clientMsgID == null || clientMsgID.length() == 0) {
+            clientMsgID = UUID.randomUUID().toString();
+        }
+        final String msgIncr = Long.toString(msgIncrSeq.getAndIncrement());
+        final String operationID = "kgram-send-pic-" + msgIncr;
+        byte[] msgData = OpenIMProtoLite.encodePictureMsgData(
+                uid, recvID, groupID, clientMsgID, senderNickname,
+                KgramServerConfig.PLATFORM_ANDROID, sessionType, pictureContentJson);
+        String dataB64 = Base64.encodeToString(msgData, Base64.NO_WRAP);
+        JSONObject frame = new JSONObject();
+        try {
+            frame.put("reqIdentifier", WS_SEND_MSG);
+            frame.put("sendID", uid);
+            frame.put("operationID", operationID);
+            frame.put("msgIncr", msgIncr);
+            frame.put("data", dataB64);
+        } catch (Exception e) {
+            return new SendResult(-1, "encode frame failed: " + e.getMessage(), null);
+        }
+
+        PendingSend pending = new PendingSend();
+        pendingSends.put(msgIncr, pending);
+        try {
+            synchronized (lock) {
+                if (socket != ws || !ws.isOpen()) {
+                    pendingSends.remove(msgIncr);
+                    return new SendResult(-1, "websocket not connected", null);
+                }
+                ws.sendText(frame.toString());
+            }
+        } catch (Throwable t) {
+            pendingSends.remove(msgIncr);
+            return new SendResult(-1, "ws send failed: " + t.getMessage(), null);
+        }
+        long waitMs = timeoutMs > 0 ? timeoutMs : DEFAULT_SEND_TIMEOUT_MS;
+        try {
+            if (!pending.latch.await(waitMs, TimeUnit.MILLISECONDS)) {
+                pendingSends.remove(msgIncr, pending);
+                return new SendResult(-1, "send ack timeout", null);
+            }
+        } catch (InterruptedException e) {
+            pendingSends.remove(msgIncr, pending);
+            Thread.currentThread().interrupt();
+            return new SendResult(-1, "send interrupted", null);
+        }
+        return new SendResult(pending.errCode, pending.errMsg, pending.data);
+    }
+
     public SendResult sendTextMessage(String recvID, String groupID, int sessionType,
                                       String senderNickname, String text,
                                       String clientMsgID, long timeoutMs) {

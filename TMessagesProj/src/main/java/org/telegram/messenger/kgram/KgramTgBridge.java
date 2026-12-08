@@ -9,7 +9,9 @@ import org.json.JSONObject;
 
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ContactsController;
+import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.ImageLoader;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.support.LongSparseIntArray;
 import org.telegram.messenger.MessagesController;
@@ -20,6 +22,11 @@ import org.telegram.messenger.Utilities;
 import org.telegram.ui.Components.ForegroundDetector;
 import org.telegram.tgnet.TLRPC;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -41,6 +48,9 @@ public final class KgramTgBridge {
     private KgramTgBridge() {}
 
     private static final AtomicInteger localMsgId = new AtomicInteger(-900000);
+
+    /** faceURL downloads currently in flight (absolute URL). */
+    private static final Set<String> faceUrlDownloads = ConcurrentHashMap.newKeySet();
 
     /** dialogId -> last applied peer hasReadSeq (outbox). */
     private static final ConcurrentHashMap<Long, Integer> peerHasReadApplied = new ConcurrentHashMap<>();
@@ -139,7 +149,10 @@ public final class KgramTgBridge {
         user.flags |= 1;
         uc.setCurrentUser(user);
         uc.saveConfig(true);
+        // Apply any persisted faceURL immediately so relaunch shows avatar before network returns.
+        applyFaceUrlToUser(user, KgramSession.faceURL(ctx));
         MessagesController.getInstance(account).putUser(user, false);
+        scheduleFaceUrlDownload(account, user, KgramSession.faceURL(ctx));
         FileLog.d("kgram bridge activated userId=" + myId);
         // Pull latest nickname/faceURL from OpenIM (non-blocking).
         refreshSelfProfileFromOpenIM(account);
@@ -205,17 +218,27 @@ public final class KgramTgBridge {
                 return;
             }
             final String faceURL = up.data;
-            OpenIMImClient.updateUserInfoAsync(me, null, faceURL, token, upd -> AndroidUtilities.runOnUIThread(() -> {
+            OpenIMImClient.updateUserInfoAsync(me, null, faceURL, token, upd -> {
                 boolean ok = upd != null && upd.ok();
                 if (ok) {
-                    KgramSession.updateFaceURL(ctx, faceURL);
-                    applyLocalSelfAvatar(account, bigSize, smallSize);
-                    NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.mainUserInfoChanged);
-                    NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_AVATAR | MessagesController.UPDATE_MASK_NAME);
+                    // Seed FileLoader paths from the just-uploaded local file, then bind stable faceURL photo ids.
+                    seedFaceFilesFromLocal(account, faceURL, file);
+                    AndroidUtilities.runOnUIThread(() -> {
+                        KgramSession.updateFaceURL(ctx, faceURL);
+                        applyLocalSelfAvatar(account, bigSize, smallSize);
+                        applyRemoteSelfAvatar(account, faceURL);
+                        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.mainUserInfoChanged);
+                        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_AVATAR | MessagesController.UPDATE_MASK_NAME);
+                        if (cb != null) cb.onDone(true);
+                    });
+                } else {
+                    AndroidUtilities.runOnUIThread(() -> {
+                        FileLog.d("kgram avatar faceURL=" + faceURL + " updateOk=false");
+                        if (cb != null) cb.onDone(false);
+                    });
                 }
                 FileLog.d("kgram avatar faceURL=" + faceURL + " updateOk=" + ok);
-                if (cb != null) cb.onDone(ok);
-            }));
+            });
         });
         return true;
     }
@@ -241,10 +264,31 @@ public final class KgramTgBridge {
             }
             if (u.faceURL != null && u.faceURL.length() > 0) {
                 KgramSession.updateFaceURL(ctx, u.faceURL);
+                applyRemoteSelfAvatar(account, u.faceURL);
             }
             NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.mainUserInfoChanged);
             NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_NAME | MessagesController.UPDATE_MASK_AVATAR);
         }));
+    }
+
+    /** Persist OpenIM faceURL onto current user.photo and download into FileLoader paths. */
+    private static void applyRemoteSelfAvatar(int account, String faceURL) {
+        if (!KgramFaceUrlPolicy.hasFaceUrl(faceURL)) {
+            return;
+        }
+        UserConfig uc = UserConfig.getInstance(account);
+        TLRPC.User user = uc.getCurrentUser();
+        if (user == null) {
+            user = MessagesController.getInstance(account).getUser(uc.getClientUserId());
+        }
+        if (user == null) {
+            return;
+        }
+        applyFaceUrlToUser(user, faceURL);
+        uc.setCurrentUser(user);
+        uc.saveConfig(true);
+        MessagesController.getInstance(account).putUser(user, false);
+        scheduleFaceUrlDownload(account, user, faceURL);
     }
 
     private static void applyLocalSelfName(int account, String nick) {
@@ -350,6 +394,10 @@ public final class KgramTgBridge {
     }
 
     private static TLRPC.TL_chat toGroupChat(Context ctx, String groupID, String title) {
+        return toGroupChat(ctx, groupID, title, null);
+    }
+
+    private static TLRPC.TL_chat toGroupChat(Context ctx, String groupID, String title, String faceURL) {
         long chatId = KgramGroupIds.chatIdForGroup(ctx, groupID);
         TLRPC.TL_chat chat = new TLRPC.TL_chat();
         chat.id = chatId;
@@ -357,8 +405,12 @@ public final class KgramTgBridge {
         chat.participants_count = 0;
         chat.date = (int) (System.currentTimeMillis() / 1000L);
         chat.version = 1;
-        chat.photo = new TLRPC.TL_chatPhotoEmpty();
         chat.flags |= 1; // creator-ish flags unused; keep simple
+        if (KgramFaceUrlPolicy.hasFaceUrl(faceURL)) {
+            applyFaceUrlToChat(chat, faceURL);
+        } else {
+            chat.photo = new TLRPC.TL_chatPhotoEmpty();
+        }
         return chat;
     }
 
@@ -387,6 +439,10 @@ public final class KgramTgBridge {
     }
 
     private static TLRPC.TL_user toUser(String userID, String nickname, String phoneHint) {
+        return toUser(userID, nickname, phoneHint, null);
+    }
+
+    private static TLRPC.TL_user toUser(String userID, String nickname, String phoneHint, String faceURL) {
         TLRPC.TL_user user = new TLRPC.TL_user();
         user.id = parseUserId(userID);
         String title = nickname;
@@ -403,7 +459,128 @@ public final class KgramTgBridge {
         user.status = new TLRPC.TL_userStatusEmpty();
         user.contact = true;
         user.mutual_contact = true;
+        applyFaceUrlToUser(user, faceURL);
         return user;
+    }
+
+    /** Attach TL_userProfilePhoto locations derived from faceURL (no download yet). */
+    private static void applyFaceUrlToUser(TLRPC.User user, String faceURL) {
+        if (user == null || !KgramFaceUrlPolicy.hasFaceUrl(faceURL)) {
+            return;
+        }
+        long photoId = KgramFaceUrlPolicy.photoIdForUrl(faceURL);
+        long volumeId = KgramFaceUrlPolicy.volumeIdForPhotoId(photoId);
+        TLRPC.TL_userProfilePhoto photo = new TLRPC.TL_userProfilePhoto();
+        photo.photo_id = photoId;
+        photo.dc_id = 2;
+        photo.photo_small = new TLRPC.TL_fileLocationToBeDeprecated();
+        photo.photo_small.volume_id = volumeId;
+        photo.photo_small.local_id = KgramFaceUrlPolicy.LOCAL_ID_SMALL;
+        photo.photo_small.dc_id = 2;
+        photo.photo_big = new TLRPC.TL_fileLocationToBeDeprecated();
+        photo.photo_big.volume_id = volumeId;
+        photo.photo_big.local_id = KgramFaceUrlPolicy.LOCAL_ID_BIG;
+        photo.photo_big.dc_id = 2;
+        user.photo = photo;
+    }
+
+    private static void applyFaceUrlToChat(TLRPC.Chat chat, String faceURL) {
+        if (chat == null || !KgramFaceUrlPolicy.hasFaceUrl(faceURL)) {
+            return;
+        }
+        long photoId = KgramFaceUrlPolicy.photoIdForUrl(faceURL);
+        long volumeId = KgramFaceUrlPolicy.volumeIdForPhotoId(photoId);
+        TLRPC.TL_chatPhoto photo = new TLRPC.TL_chatPhoto();
+        photo.photo_id = photoId;
+        photo.dc_id = 2;
+        photo.photo_small = new TLRPC.TL_fileLocationToBeDeprecated();
+        photo.photo_small.volume_id = volumeId;
+        photo.photo_small.local_id = KgramFaceUrlPolicy.LOCAL_ID_SMALL;
+        photo.photo_small.dc_id = 2;
+        photo.photo_big = new TLRPC.TL_fileLocationToBeDeprecated();
+        photo.photo_big.volume_id = volumeId;
+        photo.photo_big.local_id = KgramFaceUrlPolicy.LOCAL_ID_BIG;
+        photo.photo_big.dc_id = 2;
+        chat.photo = photo;
+    }
+
+    private static void scheduleFaceUrlDownload(int account, TLRPC.User user, String faceURL) {
+        if (user == null || user.photo == null || !KgramFaceUrlPolicy.hasFaceUrl(faceURL)) {
+            return;
+        }
+        scheduleFaceUrlDownloadLocs(account, faceURL, user.photo.photo_small, user.photo.photo_big);
+    }
+
+    private static void scheduleFaceUrlDownload(int account, TLRPC.Chat chat, String faceURL) {
+        if (chat == null || chat.photo == null || !KgramFaceUrlPolicy.hasFaceUrl(faceURL)) {
+            return;
+        }
+        scheduleFaceUrlDownloadLocs(account, faceURL, chat.photo.photo_small, chat.photo.photo_big);
+    }
+
+    private static void scheduleFaceUrlDownloadLocs(int account, String faceURL,
+                                                   TLRPC.FileLocation small, TLRPC.FileLocation big) {
+        if (!KgramFaceUrlPolicy.hasFaceUrl(faceURL) || (small == null && big == null)) {
+            return;
+        }
+        final String url = faceURL.trim();
+        if (!faceUrlDownloads.add(url)) {
+            return; // already downloading
+        }
+        Utilities.globalQueue.postRunnable(() -> {
+            try {
+                boolean wrote = false;
+                if (small != null) {
+                    wrote |= ensureFaceFile(account, url, small);
+                }
+                if (big != null) {
+                    wrote |= ensureFaceFile(account, url, big);
+                }
+                if (!wrote) {
+                    return;
+                }
+                AndroidUtilities.runOnUIThread(() -> {
+                    try {
+                        String smallKey = KgramFaceUrlPolicy.cacheKeySmall(url);
+                        String bigKey = KgramFaceUrlPolicy.cacheKeyBig(url);
+                        if (smallKey != null) {
+                            ImageLoader.getInstance().removeImage(smallKey);
+                        }
+                        if (bigKey != null) {
+                            ImageLoader.getInstance().removeImage(bigKey);
+                        }
+                        NotificationCenter.getInstance(account).postNotificationName(
+                                NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_AVATAR);
+                        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.mainUserInfoChanged);
+                    } catch (Throwable t) {
+                        FileLog.e(t);
+                    }
+                });
+            } catch (Throwable t) {
+                FileLog.e(t);
+            } finally {
+                faceUrlDownloads.remove(url);
+            }
+        });
+    }
+
+    private static boolean ensureFaceFile(int account, String url, TLRPC.FileLocation location) {
+        if (location == null) {
+            return false;
+        }
+        File dest = FileLoader.getInstance(account).getPathToAttach(location, false);
+        if (dest == null || dest.getPath() == null || dest.getPath().length() == 0) {
+            return false;
+        }
+        if (dest.exists() && dest.length() > 0) {
+            return true;
+        }
+        File parent = dest.getParentFile();
+        if (parent != null && !parent.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        return downloadUrlToFile(url, dest);
     }
 
 
@@ -561,9 +738,10 @@ public final class KgramTgBridge {
         ArrayList<TLRPC.User> users = new ArrayList<>();
         ArrayList<TLRPC.TL_contact> contacts = new ArrayList<>();
         for (OpenIMImClient.UserInfo u : byId.values()) {
-            TLRPC.TL_user user = toUser(u.userID, u.nickname, null);
+            TLRPC.TL_user user = toUser(u.userID, u.nickname, null, u.faceURL);
             if (user.id == 0) continue;
             users.add(user);
+            scheduleFaceUrlDownload(account, user, u.faceURL);
             TLRPC.TL_contact c = new TLRPC.TL_contact();
             c.user_id = user.id;
             contacts.add(c);
@@ -691,20 +869,30 @@ public final class KgramTgBridge {
                 if (TextUtils.isEmpty(title)) {
                     title = c.groupID;
                 }
-                TLRPC.TL_chat chat = toGroupChat(appCtx, c.groupID, title);
+                String gFace = c.faceURL;
+                TLRPC.TL_chat chat = toGroupChat(appCtx, c.groupID, title, gFace);
                 mc.putChat(chat, false);
+                scheduleFaceUrlDownload(account, chat, gFace);
             } else {
                 long peerId = parseUserId(c.userID);
                 if (peerId == 0) continue;
                 dialogId = peerId;
-                if (TextUtils.isEmpty(title) && names.containsKey(c.userID)) {
-                    title = names.get(c.userID).nickname;
+                String face = c.faceURL;
+                if (names.containsKey(c.userID)) {
+                    OpenIMImClient.UserInfo nu = names.get(c.userID);
+                    if (TextUtils.isEmpty(title)) {
+                        title = nu.nickname;
+                    }
+                    if (TextUtils.isEmpty(face)) {
+                        face = nu.faceURL;
+                    }
                 }
                 if (TextUtils.isEmpty(title)) {
                     title = c.userID;
                 }
-                TLRPC.TL_user user = toUser(c.userID, title, null);
+                TLRPC.TL_user user = toUser(c.userID, title, null, face);
                 mc.putUser(user, false);
+                scheduleFaceUrlDownload(account, user, face);
             }
 
             TLRPC.TL_dialog dialog = new TLRPC.TL_dialog();
@@ -977,12 +1165,8 @@ public final class KgramTgBridge {
                             int id = KgramHistoryPolicy.messageIdForSeq(seq, localMsgId.getAndDecrement());
                             boolean out = me.equals(m.sendID);
                             boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHasRead);
-                            TLRPC.TL_message msg;
-                            if (isGroup) {
-                                msg = buildGroupMessage(me, groupID, dialogId, m.sendID, m.text, m.sendTime, id, out, false, outUnread);
-                            } else {
-                                msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
-                            }
+                            TLRPC.TL_message msg = buildFromChatMessage(account, me,
+                                    isGroup ? groupID : peer, dialogId, isGroup, m, id, out, outUnread);
                             try {
                                 long from = parseUserId(m.sendID);
                                 msg.from_id = new TLRPC.TL_peerUser();
@@ -1058,11 +1242,19 @@ public final class KgramTgBridge {
         return true;
     }
 
-    /** Intercept text send for OpenIM peers. */
+    /** Intercept text / picture send for OpenIM peers. */
     public static boolean sendTextOpenIM(final int account, final SendMessagesHelper.SendMessageParams params) {
         Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
         if (!enabled(ctx) || params == null || params.peer == 0) {
             return false;
+        }
+        // Picture path (second cut of kgram #7): local photo/path → MinIO → WSS 1003.
+        if (params.photo != null || (params.path != null && params.path.length() > 0
+                && params.document == null && params.videoEditedInfo == null
+                && params.poll == null && params.game == null && params.location == null
+                && params.sendingStory == null && params.richMessage == null
+                && looksLikeImagePath(params.path))) {
+            return sendPictureOpenIM(account, params);
         }
         if (params.message == null || params.message.length() == 0) {
             return false;
@@ -1151,6 +1343,142 @@ public final class KgramTgBridge {
         return true;
     }
 
+
+    private static boolean looksLikeImagePath(String path) {
+        if (path == null) return false;
+        String p = path.toLowerCase();
+        return p.endsWith(".jpg") || p.endsWith(".jpeg") || p.endsWith(".png")
+                || p.endsWith(".webp") || p.endsWith(".gif") || p.endsWith(".heic");
+    }
+
+    /** Upload local image to OpenIM object store, then send PictureElem over WSS 1003. */
+    public static boolean sendPictureOpenIM(final int account, final SendMessagesHelper.SendMessageParams params) {
+        Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+        if (!enabled(ctx) || params == null || params.peer == 0) {
+            return false;
+        }
+        final String path = params.path;
+        if (path == null || path.length() == 0) {
+            // TL_photo without path: not enough for MinIO upload in this cut.
+            FileLog.e("kgram picture send missing local path");
+            return false;
+        }
+        final File localFile = new File(path);
+        if (!localFile.exists() || localFile.length() <= 0) {
+            FileLog.e("kgram picture send file missing " + path);
+            return false;
+        }
+        final String me = KgramSession.userID(ctx);
+        final long dialogId = params.peer;
+        final boolean isGroup = dialogId < 0;
+        final String peer = isGroup ? null : openImId(dialogId);
+        final String groupID = isGroup ? KgramGroupIds.groupIdForDialog(ctx, dialogId) : null;
+        if (isGroup && (groupID == null || groupID.length() == 0)) {
+            return false;
+        }
+        final String nick = KgramSession.nickname(ctx);
+        final int localId = localMsgId.getAndDecrement();
+        final String clientMsgID = java.util.UUID.randomUUID().toString();
+        pendingLocalClientMsg.put(localId, clientMsgID);
+        pendingClientLocalId.put(clientMsgID, localId);
+
+        OpenIMImClient.ChatMessage pending = new OpenIMImClient.ChatMessage();
+        pending.sendID = me;
+        pending.recvID = peer;
+        pending.clientMsgID = clientMsgID;
+        pending.contentType = OpenIMProtoLite.CONTENT_PICTURE;
+        pending.pictureUrl = path; // local preview until upload finishes
+        pending.text = KgramMediaPolicy.PICTURE_PLACEHOLDER;
+        pending.sendTime = System.currentTimeMillis();
+        MessageObject mo = messageObjectFromChatMessage(account, me, isGroup ? groupID : peer,
+                dialogId, isGroup, pending, localId, true, true);
+        mo.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SENDING;
+        mo.messageOwner.attachPath = path;
+        mo.attachPathExists = true;
+        mo.mediaExists = true;
+        ArrayList<MessageObject> arr = new ArrayList<>();
+        arr.add(mo);
+        MessagesController.getInstance(account).dialogMessage.put(dialogId, arr);
+        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.didReceiveNewMessages, dialogId, arr, false, 0);
+
+        final String token = KgramSession.imToken(ctx);
+        ensureWebSocket();
+        Runnable doSend = () -> {
+            String objectName = (me != null ? me : "user") + "/chat_" + System.currentTimeMillis() + "_"
+                    + localFile.getName();
+            OpenIMImClient.uploadImageAsync(localFile, objectName, token, up -> {
+                if (up == null || !up.ok() || up.data == null || up.data.length() == 0) {
+                    AndroidUtilities.runOnUIThread(() -> {
+                        clearPendingMaps(localId, clientMsgID);
+                        mo.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+                        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.messageSendError, localId);
+                        FileLog.e("kgram picture upload fail " + (up == null ? "null" : up.errCode + "/" + up.errMsg));
+                        try {
+                            Toast.makeText(ctx, "图片上传失败", Toast.LENGTH_SHORT).show();
+                        } catch (Throwable ignore) {
+                        }
+                    });
+                    return;
+                }
+                final String url = up.data;
+                int w = 800;
+                int h = 800;
+                try {
+                    android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+                    opts.inJustDecodeBounds = true;
+                    android.graphics.BitmapFactory.decodeFile(path, opts);
+                    if (opts.outWidth > 0) w = opts.outWidth;
+                    if (opts.outHeight > 0) h = opts.outHeight;
+                } catch (Throwable ignore) {
+                }
+                String contentJson = KgramMediaPolicy.buildPictureContentJson(url, w, h, localFile.length(), null);
+                OpenIMImClient.sendPictureAsync(token, me, peer, groupID, nick, contentJson, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
+                    // Reuse text send result handling with picture placeholder text.
+                    handleSendTextResult(account, ctx, me, peer, groupID, dialogId, isGroup, localId, clientMsgID,
+                            KgramMediaPolicy.PICTURE_PLACEHOLDER, mo.messageOwner, result);
+                    if (result != null && result.ok()) {
+                        // Ensure media points at remote URL for future reopen.
+                        attachPictureMedia(mo.messageOwner, url, w, h);
+                        mo.messageOwner.attachPath = path;
+                        mo.attachPathExists = true;
+                        mo.mediaExists = true;
+                        schedulePictureDownload(account, mo, url);
+                    }
+                }));
+            });
+        };
+        if (isGroup) {
+            doSend.run();
+            return true;
+        }
+        OpenIMImClient.isFriendAsync(me, peer, token, friendRes -> {
+            boolean mutual = friendRes != null && friendRes.ok() && friendRes.data != null
+                    && KgramSendPolicy.mayAttemptTextSend(friendRes.data.mutual())
+                    && KgramMediaPolicy.maySendPicture(friendRes.data.mutual());
+            if (!mutual) {
+                final int failCode = (friendRes != null && !friendRes.ok() && friendRes.errCode != 0)
+                        ? friendRes.errCode
+                        : KgramSendPolicy.ERR_NOT_PEERS_FRIEND;
+                OpenIMImClient.requestFriendAsync(peer, token, reqRes -> AndroidUtilities.runOnUIThread(() -> {
+                    clearPendingMaps(localId, clientMsgID);
+                    boolean requested = reqRes != null && reqRes.ok();
+                    String userMsg = failCode == KgramSendPolicy.ERR_NOT_PEERS_FRIEND
+                            ? KgramSendPolicy.notFriendUserMessage(requested)
+                            : ("Cannot send (" + failCode + ")");
+                    FileLog.e("kgram picture send blocked peer=" + peer + " " + userMsg);
+                    mo.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+                    NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.messageSendError, localId);
+                    try {
+                        Toast.makeText(ctx, userMsg, Toast.LENGTH_LONG).show();
+                    } catch (Throwable ignore) {
+                    }
+                }));
+                return;
+            }
+            doSend.run();
+        });
+        return true;
+    }
 
     private static void handleSendTextResult(int account, Context ctx, String me, String peer, String groupID,
                                              long dialogId, boolean isGroup, int localId, String clientMsgID,
@@ -1266,6 +1594,199 @@ public final class KgramTgBridge {
         msg.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
         msg.attachPath = "";
         return msg;
+    }
+
+    private static boolean isPictureMessage(OpenIMImClient.ChatMessage m) {
+        if (m == null) return false;
+        if (KgramMediaPolicy.isPicture(m.contentType)) return true;
+        return m.pictureUrl != null && m.pictureUrl.length() > 0;
+    }
+
+    private static String pictureUrlOf(OpenIMImClient.ChatMessage m) {
+        if (m == null) return null;
+        if (m.pictureUrl != null && m.pictureUrl.length() > 0) return m.pictureUrl;
+        if (m.contentJson != null && m.contentJson.length() > 0) {
+            return KgramMediaPolicy.parsePicture(m.contentJson).bestUrl();
+        }
+        return null;
+    }
+
+    private static void attachPictureMedia(TLRPC.TL_message msg, String url, int w, int h) {
+        if (msg == null || url == null || url.length() == 0) {
+            return;
+        }
+        msg.message = KgramMediaPolicy.PICTURE_PLACEHOLDER;
+        TLRPC.TL_messageMediaPhoto media = new TLRPC.TL_messageMediaPhoto();
+        media.photo = new TLRPC.TL_photo();
+        media.photo.id = Math.abs((long) url.hashCode());
+        if (media.photo.id == 0) media.photo.id = 1;
+        media.photo.date = msg.date;
+        media.photo.file_reference = new byte[0];
+        media.photo.sizes = new ArrayList<>();
+        TLRPC.TL_photoSize size = new TLRPC.TL_photoSize();
+        size.type = "x";
+        size.w = w > 0 ? w : 800;
+        size.h = h > 0 ? h : 800;
+        size.size = 1;
+        size.location = new TLRPC.TL_fileLocationToBeDeprecated();
+        long vol = (Math.abs((long) url.hashCode()) << 1) | 1L;
+        int localId = Math.abs(url.hashCode());
+        if (localId == 0) localId = 1;
+        size.location.volume_id = vol;
+        size.location.local_id = localId;
+        size.location.dc_id = Integer.MIN_VALUE;
+        media.photo.sizes.add(size);
+        // small thumb clone for layout
+        TLRPC.TL_photoSize thumb = new TLRPC.TL_photoSize();
+        thumb.type = "m";
+        thumb.w = Math.max(40, size.w / 4);
+        thumb.h = Math.max(40, size.h / 4);
+        thumb.size = 1;
+        thumb.location = size.location;
+        media.photo.sizes.add(thumb);
+        msg.media = media;
+        msg.flags |= TLRPC.MESSAGE_FLAG_HAS_MEDIA;
+    }
+
+    private static TLRPC.TL_message buildFromChatMessage(int account, String me, String peerOrGroupId, long dialogId,
+                                                        boolean group, OpenIMImClient.ChatMessage m,
+                                                        int id, boolean out, boolean outUnread) {
+        String text = m != null && m.text != null ? m.text : "";
+        if (isPictureMessage(m)) {
+            text = KgramMediaPolicy.PICTURE_PLACEHOLDER;
+        }
+        TLRPC.TL_message msg;
+        if (group) {
+            msg = buildGroupMessage(me, peerOrGroupId, dialogId, m != null ? m.sendID : me,
+                    text, m != null ? m.sendTime : System.currentTimeMillis(), id, out, false, outUnread);
+        } else {
+            msg = buildMessage(me, peerOrGroupId, text,
+                    m != null ? m.sendTime : System.currentTimeMillis(), id, out, false, outUnread);
+        }
+        if (isPictureMessage(m)) {
+            String url = pictureUrlOf(m);
+            attachPictureMedia(msg, url,
+                    m != null ? m.pictureWidth : 0, m != null ? m.pictureHeight : 0);
+            if (account >= 0 && url != null && url.length() > 0) {
+                schedulePictureDownloadTl(account, msg, url);
+            }
+        }
+        return msg;
+    }
+
+    private static MessageObject messageObjectFromChatMessage(int account, String me, String peerOrGroupId,
+                                                              long dialogId, boolean group,
+                                                              OpenIMImClient.ChatMessage m, int id,
+                                                              boolean out, boolean outUnread) {
+        TLRPC.TL_message msg = buildFromChatMessage(account, me, peerOrGroupId, dialogId, group, m, id, out, outUnread);
+        MessageObject mo = new MessageObject(account, msg, true, false);
+        String url = pictureUrlOf(m);
+        if (url != null && url.length() > 0 && msg.media instanceof TLRPC.TL_messageMediaPhoto) {
+            // Re-bind MessageObject flags when download finishes.
+            schedulePictureDownload(account, mo, url);
+        }
+        return mo;
+    }
+
+    private static void schedulePictureDownload(int account, MessageObject mo, String url) {
+        if (mo == null) return;
+        schedulePictureDownloadTl(account, mo.messageOwner, url, mo);
+    }
+
+    private static void schedulePictureDownloadTl(int account, TLRPC.TL_message msg, String url) {
+        schedulePictureDownloadTl(account, msg, url, null);
+    }
+
+    private static void schedulePictureDownloadTl(int account, TLRPC.TL_message msg, String url, MessageObject mo) {
+        if (msg == null || url == null || url.length() == 0) {
+            return;
+        }
+        final long dialogId = msg.dialog_id;
+        Utilities.globalQueue.postRunnable(() -> {
+            try {
+                File dest = FileLoader.getInstance(account).getPathToMessage(msg);
+                if (dest == null || dest.getPath() == null || dest.getPath().length() == 0) {
+                    return;
+                }
+                if (!dest.exists() || dest.length() == 0) {
+                    File parent = dest.getParentFile();
+                    if (parent != null && !parent.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        parent.mkdirs();
+                    }
+                    if (!downloadUrlToFile(url, dest)) {
+                        return;
+                    }
+                }
+                if (!dest.exists() || dest.length() == 0) {
+                    return;
+                }
+                final String path = dest.getAbsolutePath();
+                AndroidUtilities.runOnUIThread(() -> {
+                    try {
+                        msg.attachPath = path;
+                        if (mo != null) {
+                            mo.attachPathExists = true;
+                            mo.mediaExists = true;
+                            ArrayList<MessageObject> arr = new ArrayList<>();
+                            arr.add(mo);
+                            NotificationCenter.getInstance(account).postNotificationName(
+                                    NotificationCenter.replaceMessagesObjects, mo.getDialogId(), arr, false);
+                        }
+                        NotificationCenter.getInstance(account).postNotificationName(
+                                NotificationCenter.updateMessageMedia, msg);
+                    } catch (Throwable t) {
+                        FileLog.e(t);
+                    }
+                });
+            } catch (Throwable t) {
+                FileLog.e(t);
+            }
+        });
+    }
+
+    private static boolean downloadUrlToFile(String urlStr, File dest) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(30000);
+            conn.setInstanceFollowRedirects(true);
+            int code = conn.getResponseCode();
+            if (code >= 400) {
+                return false;
+            }
+            InputStream is = conn.getInputStream();
+            File tmp = new File(dest.getAbsolutePath() + ".part");
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = is.read(buf)) > 0) {
+                    fos.write(buf, 0, n);
+                }
+                fos.flush();
+            }
+            is.close();
+            if (!tmp.renameTo(dest)) {
+                // fallback copy
+                try (InputStream in = new java.io.FileInputStream(tmp); FileOutputStream out = new FileOutputStream(dest)) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+            return dest.exists() && dest.length() > 0;
+        } catch (Throwable t) {
+            FileLog.e(t);
+            return false;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
     }
 
     /** Mark our own conversation cursor as read on OpenIM (fires receipt to peer). */
@@ -1516,18 +2037,30 @@ public final class KgramTgBridge {
                     cm.contentType = pm.contentType;
                     cm.seq = pm.seq;
                     cm.sendTime = pm.bestSendTimeMs();
-                    cm.text = OpenIMProtoLite.extractText(pm.content);
-                    if (cm.text == null) {
-                        cm.text = "";
+                    if (KgramMediaPolicy.isPicture(pm.contentType) || KgramMediaPolicy.looksLikePictureJson(pm.content)) {
+                        cm.contentType = OpenIMProtoLite.CONTENT_PICTURE;
+                        cm.contentJson = pm.content;
+                        KgramMediaPolicy.Picture pic = KgramMediaPolicy.parsePicture(pm.content);
+                        cm.pictureUrl = pic.bestUrl();
+                        cm.pictureWidth = pic.width;
+                        cm.pictureHeight = pic.height;
+                        cm.text = KgramMediaPolicy.PICTURE_PLACEHOLDER;
+                    } else {
+                        cm.text = OpenIMProtoLite.extractText(pm.content);
+                        if (cm.text == null) {
+                            cm.text = "";
+                        }
                     }
                     // LiveKit 1:1 invite: alert callee; rewrite bubble text.
-                    if (KgramLiveKitPolicy.isInviteText(cm.text) && pm.sendID != null && !pm.sendID.equals(me)) {
+                    if (!KgramMediaPolicy.isPicture(cm.contentType)
+                            && KgramLiveKitPolicy.isInviteText(cm.text) && pm.sendID != null && !pm.sendID.equals(me)) {
                         KgramLiveKitPolicy.Invite inv = KgramLiveKitPolicy.parseInvite(cm.text);
                         if (inv.ok) {
                             KgramLiveKitCalls.onInviteReceived(ctx, pm.sendID, inv.room, inv.video);
                         }
                         cm.text = KgramLiveKitPolicy.displayInviteText(inv.video);
-                    } else if (KgramLiveKitPolicy.isInviteText(cm.text)) {
+                    } else if (!KgramMediaPolicy.isPicture(cm.contentType)
+                            && KgramLiveKitPolicy.isInviteText(cm.text)) {
                         KgramLiveKitPolicy.Invite inv = KgramLiveKitPolicy.parseInvite(cm.text);
                         cm.text = KgramLiveKitPolicy.displayInviteText(inv.video);
                     }
@@ -1646,9 +2179,7 @@ public final class KgramTgBridge {
                         int id = (int) Math.min(seq, Integer.MAX_VALUE);
                         boolean out = me.equals(m.sendID);
                         boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHas);
-                        TLRPC.TL_message msg = dialogId < 0
-                    ? buildGroupMessage(me, peer, dialogId, m.sendID, m.text, m.sendTime, id, out, false, outUnread)
-                    : buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
+                        TLRPC.TL_message msg = buildFromChatMessage(account, me, peer, dialogId, dialogId < 0, m, id, out, outUnread);
                         promotePendingToServer(account, dialogId, loc, clientId, msg, id);
                     } else {
                         dropPendingLocal(account, loc, clientId);
@@ -1663,9 +2194,7 @@ public final class KgramTgBridge {
                 int id = (int) Math.min(seq, Integer.MAX_VALUE);
                 boolean out = me.equals(m.sendID);
                 boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHas);
-                TLRPC.TL_message msg = dialogId < 0
-                    ? buildGroupMessage(me, peer, dialogId, m.sendID, m.text, m.sendTime, id, out, false, outUnread)
-                    : buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
+                TLRPC.TL_message msg = buildFromChatMessage(account, me, peer, dialogId, dialogId < 0, m, id, out, outUnread);
                 promotePendingToServer(account, dialogId, loc, clientId, msg, id);
                 if (seq > newMax) {
                     newMax = seq;
@@ -1690,10 +2219,7 @@ public final class KgramTgBridge {
             int id = seq > 0 ? (int) Math.min(seq, Integer.MAX_VALUE) : localMsgId.getAndDecrement();
             boolean out = me.equals(m.sendID);
             boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHas);
-            TLRPC.TL_message msg = dialogId < 0
-                    ? buildGroupMessage(me, peer, dialogId, m.sendID, m.text, m.sendTime, id, out, false, outUnread)
-                    : buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
-            MessageObject mo = new MessageObject(account, msg, true, false);
+            MessageObject mo = messageObjectFromChatMessage(account, me, peer, dialogId, dialogId < 0, m, id, out, outUnread);
             fresh.add(mo);
             if (seq > newMax) {
                 newMax = seq;
@@ -1974,7 +2500,7 @@ public final class KgramTgBridge {
                 int id = KgramHistoryPolicy.messageIdForSeq(seq, localMsgId.getAndDecrement());
                 boolean out = me.equals(m.sendID);
                 boolean outUnread = KgramReadDedupPolicy.outUnread(out, id, peerHas);
-                TLRPC.TL_message msg = buildMessage(me, peer, m.text, m.sendTime, id, out, false, outUnread);
+                TLRPC.TL_message msg = buildFromChatMessage(account, me, peer, dialogId, false, m, id, out, outUnread);
                 built.add(msg);
                 noteMessageKeys(dialogId, seq, m.clientMsgID, m.serverMsgID);
                 if (seq > maxSeq) maxSeq = seq;
