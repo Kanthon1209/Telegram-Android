@@ -1520,6 +1520,17 @@ public final class KgramTgBridge {
                     if (cm.text == null) {
                         cm.text = "";
                     }
+                    // LiveKit 1:1 invite: alert callee; rewrite bubble text.
+                    if (KgramLiveKitPolicy.isInviteText(cm.text) && pm.sendID != null && !pm.sendID.equals(me)) {
+                        KgramLiveKitPolicy.Invite inv = KgramLiveKitPolicy.parseInvite(cm.text);
+                        if (inv.ok) {
+                            KgramLiveKitCalls.onInviteReceived(ctx, pm.sendID, inv.room, inv.video);
+                        }
+                        cm.text = KgramLiveKitPolicy.displayInviteText(inv.video);
+                    } else if (KgramLiveKitPolicy.isInviteText(cm.text)) {
+                        KgramLiveKitPolicy.Invite inv = KgramLiveKitPolicy.parseInvite(cm.text);
+                        cm.text = KgramLiveKitPolicy.displayInviteText(inv.video);
+                    }
                     if (groupID != null && groupID.length() > 0) {
                         ArrayList<OpenIMImClient.ChatMessage> list = byGroup.get(groupID);
                         if (list == null) {

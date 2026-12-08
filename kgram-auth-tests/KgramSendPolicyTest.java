@@ -67,11 +67,19 @@ public final class KgramSendPolicyTest {
             int start = pair[1].indexOf("ws.start(sendID, imToken)");
             expect(restart >= 0 && start > restart, pair[0] + " send checks WS user before (re)start");
         }
+        expect(!single.contains("/v1/messages/send"), "sendText must not POST gateway HTTP /v1/messages/send");
         String helper = methodBody(client, "private static void restartWebSocketIfUserMismatch(");
         expect(helper.contains("!wsUser.equals(sendID)") && helper.contains("ws.stop()"),
                 "mismatch between WS session user and sendID stops WS");
         expect(helper.contains("sendID == null || sendID.length() == 0"),
                 "empty sendID (legacy caller) does not tear down the session");
+
+        String bridge = read(root, "TMessagesProj/src/main/java/org/telegram/messenger/kgram/KgramTgBridge.java");
+        expect(bridge.contains("sendTextAsync(token, me, peer, nick, textMsg, clientMsgID"),
+                "KgramTgBridge passes sendID to sendTextAsync");
+        String livekit = read(root, "TMessagesProj/src/main/java/org/telegram/messenger/kgram/KgramLiveKitCalls.java");
+        expect(livekit.contains("sendTextAsync(imToken, me, peer, nick, text, null"),
+                "KgramLiveKitCalls passes sendID to sendTextAsync");
     }
 
     private static String read(Path root, String rel) throws Exception {
