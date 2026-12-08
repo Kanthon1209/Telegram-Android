@@ -1,7 +1,12 @@
 import org.telegram.messenger.kgram.KgramSendPolicy;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+
 public final class KgramSendPolicyTest {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         expect(KgramSendPolicy.usesOfficialWsUplink(), "must use WS uplink");
         expect(!KgramSendPolicy.allowsHttpAdminSendFallback(), "no HTTP admin send fallback");
         expect(!KgramSendPolicy.tokenAllowedInWebSocketUrl(), "token not in WS URL");
@@ -30,7 +35,116 @@ public final class KgramSendPolicyTest {
         expect(KgramSendPolicy.describeSendFailure(1303).contains("1303"), "describe 1303");
         expect(KgramSendPolicy.describeSendFailure(500).contains("500"), "describe other codes");
 
+        testWsWriteSerializationAndSendIdRestart(args.length > 0 ? Paths.get(args[0]) : Paths.get(".."));
+
         System.out.println("OK: all KgramSendPolicy checks passed");
+    }
+
+    /** c76fc756 behavior: ping + business sendText share the session lock; sendID mismatch restarts WS. */
+    private static void testWsWriteSerializationAndSendIdRestart(Path root) throws Exception {
+        String ws = read(root, "TMessagesProj/src/main/java/org/telegram/messenger/kgram/OpenIMWebSocket.java");
+        String ping = braceBody(ws, "private final Runnable pingRunnable");
+        int[] pingLock = lockSpanAround(ping, ping.indexOf("ws.sendText("), "ping");
+        expect(pingLock != null, "ping sendText must be inside a synchronized (lock) block");
+        // Only the business send, not the ping, is in sendTextMessage.
+        String send = braceBody(ws, "public SendResult sendTextMessage(String recvID, String groupID, int sessionType");
+        int bizSend = send.indexOf("ws.sendText(frame.toString())");
+        int[] sendLock = lockSpanAround(send, bizSend, "business send");
+        expect(sendLock != null, "business sendText must be inside a synchronized (lock) block");
+        String locked = sendLock == null ? "" : send.substring(sendLock[0], sendLock[1]);
+        expect(locked.contains("if (socket != ws || !ws.isOpen())"),
+                "locked send must verify the socket is still the live one");
+        int stale = locked.indexOf("pendingSends.remove(msgIncr);");
+        expect(stale >= 0 && stale < locked.indexOf("ws.sendText("),
+                "stale socket must drop pending send before writing");
+        expect(ws.contains("public String getUserID()"), "OpenIMWebSocket exposes session userID");
+
+        String client = read(root, "TMessagesProj/src/main/java/org/telegram/messenger/kgram/OpenIMImClient.java");
+        String single = methodBody(client, "public static ApiResult<JSONObject> sendText(String imToken, String sendID");
+        String group = methodBody(client, "public static ApiResult<JSONObject> sendGroupText(");
+        for (String[] pair : new String[][]{{"single", single}, {"group", group}}) {
+            int restart = pair[1].indexOf("restartWebSocketIfUserMismatch(ws, sendID)");
+            int start = pair[1].indexOf("ws.start(sendID, imToken)");
+            expect(restart >= 0 && start > restart, pair[0] + " send checks WS user before (re)start");
+        }
+        String helper = methodBody(client, "private static void restartWebSocketIfUserMismatch(");
+        expect(helper.contains("!wsUser.equals(sendID)") && helper.contains("ws.stop()"),
+                "mismatch between WS session user and sendID stops WS");
+        expect(helper.contains("sendID == null || sendID.length() == 0"),
+                "empty sendID (legacy caller) does not tear down the session");
+    }
+
+    private static String read(Path root, String rel) throws Exception {
+        return new String(Files.readAllBytes(root.resolve(rel)), StandardCharsets.UTF_8);
+    }
+
+    /** Body from the given signature to the next top-level (4-space indented) closing brace. */
+    private static String methodBody(String src, String signature) {
+        int i = src.indexOf(signature);
+        if (i < 0) {
+            throw new AssertionError("missing " + signature);
+        }
+        int end = src.indexOf("\n    }\n", i);
+        return end < 0 ? src.substring(i) : src.substring(i, end);
+    }
+
+    /** Text from the signature through its matching closing brace (brace counting). */
+    private static String braceBody(String src, String signature) {
+        int i = src.indexOf(signature);
+        if (i < 0) {
+            throw new AssertionError("missing " + signature);
+        }
+        int open = src.indexOf('{', i);
+        int depth = 0;
+        for (int j = open; j < src.length(); j++) {
+            char c = src.charAt(j);
+            if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    return src.substring(i, j + 1);
+                }
+            }
+        }
+        return src.substring(i);
+    }
+
+    /**
+     * If {@code target} lies inside a {@code synchronized (lock) { ... }} block, returns that
+     * block's [start, end]; otherwise null. Braces are matched by counting.
+     */
+    private static int[] lockSpanAround(String body, int target, String what) {
+        if (target < 0) {
+            throw new AssertionError("missing target write in " + what);
+        }
+        String marker = "synchronized (lock)";
+        int from = 0;
+        while (true) {
+            int k = body.indexOf(marker, from);
+            if (k < 0 || k > target) {
+                return null;
+            }
+            int open = body.indexOf('{', k);
+            int depth = 0;
+            int close = -1;
+            for (int j = open; j < body.length(); j++) {
+                char c = body.charAt(j);
+                if (c == '{') {
+                    depth++;
+                } else if (c == '}') {
+                    depth--;
+                    if (depth == 0) {
+                        close = j;
+                        break;
+                    }
+                }
+            }
+            if (open < target && target < close) {
+                return new int[]{open, close};
+            }
+            from = k + marker.length();
+        }
     }
 
     private static void expect(boolean cond, String msg) {
