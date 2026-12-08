@@ -6255,7 +6255,50 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
         showDialog(new GiftSheet(getContext(), currentAccount, getDialogId(), null, null));
     }
 
+    /**
+     * kgram: 1:1 call entry on the profile (header call / video icons, profile
+     * action row, phone long-press menu). OpenIM + LiveKit always offers it for
+     * another real user, even without a Telegram UserFull; otherwise Telegram's
+     * UserFull flags decide. Clicks still go through VoIPHelper.startCall ->
+     * KgramLiveKitCalls (never MTProto in OpenIM mode). Group profiles are not covered.
+     */
+    private boolean kgramDirectCallEntryVisible(TLRPC.User kgramUser, TLRPC.UserFull kgramUserFull) {
+        return org.telegram.messenger.kgram.KgramLiveKitPolicy.directCallEntryVisible(
+                org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH,
+                org.telegram.messenger.kgram.KgramServerConfig.ENABLE_LIVEKIT_1V1,
+                org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL),
+                userId != 0 && kgramUser != null,
+                kgramDirectCallPeerExcluded(kgramUser),
+                kgramUserFull != null && kgramUserFull.phone_calls_available);
+    }
+
+    private boolean kgramDirectVideoCallEntryVisible(TLRPC.User kgramUser, TLRPC.UserFull kgramUserFull) {
+        return org.telegram.messenger.kgram.KgramLiveKitPolicy.directVideoCallEntryVisible(
+                org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH,
+                org.telegram.messenger.kgram.KgramServerConfig.ENABLE_LIVEKIT_1V1,
+                org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL),
+                userId != 0 && kgramUser != null,
+                kgramDirectCallPeerExcluded(kgramUser),
+                kgramUserFull != null && kgramUserFull.phone_calls_available,
+                kgramUserFull != null && kgramUserFull.video_calls_available);
+    }
+
+    private boolean kgramDirectCallPeerExcluded(TLRPC.User kgramUser) {
+        if (kgramUser == null || currentEncryptedChat != null) {
+            return true;
+        }
+        return UserObject.isUserSelf(kgramUser)
+                || UserObject.isBot(kgramUser)
+                || UserObject.isDeleted(kgramUser)
+                || UserObject.isReplyUser(kgramUser)
+                || UserObject.isService(kgramUser.id);
+    }
+
     private void onCallClicked(boolean isVideoCall) {
+        if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL)) {
+            org.telegram.messenger.kgram.KgramUnavailable.show(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL);
+            return;
+        }
         if (userId != 0) {
             TLRPC.User user = getMessagesController().getUser(userId);
             if (user != null) {
@@ -7577,12 +7620,12 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
             o.setScrimViewBackground(listView.getClipBackground(view));
             o.setLongPressSelectionEnabled(false);
             if (position == phoneRow) {
-                if (userInfo != null && userInfo.phone_calls_available) {
+                if (kgramDirectCallEntryVisible(user, userInfo)) {
                     o.add(R.drawable.msg_calls, getString(R.string.CallViaTelegram), () -> {
                         if (getParentActivity() == null) return;
                         VoIPHelper.startCall(user, false, userInfo != null && userInfo.video_calls_available, getParentActivity(), userInfo, getAccountInstance());
                     });
-                    if (userInfo.video_calls_available) {
+                    if (kgramDirectVideoCallEntryVisible(user, userInfo)) {
                         o.add(R.drawable.msg_videocall, getString(R.string.VideoCallViaTelegram), () -> {
                             if (getParentActivity() == null) return;
                             VoIPHelper.startCall(user, true, userInfo != null && userInfo.video_calls_available, getParentActivity(), userInfo, getAccountInstance());
@@ -12354,9 +12397,9 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                     editItemVisible = true;
                 }
 
-                if (userInfo != null && userInfo.phone_calls_available) {
+                if (kgramDirectCallEntryVisible(user, userInfo)) {
                     callItemVisible = true;
-                    videoCallItemVisible = userInfo.video_calls_available;
+                    videoCallItemVisible = kgramDirectVideoCallEntryVisible(user, userInfo);
                 }
                 if (isBot || getContactsController().contactsDict.get(userId) == null) {
                     if (MessagesController.isSupportUser(user)) {
@@ -12415,8 +12458,10 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                     if (getMessagesController().config.walletAvailable.get() && !MessagesController.isSupportUser(user) && !UserObject.isService(user.id)) {
                         otherItem.addSubItem(send_money, R.drawable.ic_gram, LocaleController.getString(R.string.WalletSendMoney));
                     }
-                    otherItem.addSubItem(start_secret_chat, R.drawable.msg_secret, LocaleController.getString(R.string.StartEncryptedChat));
-                    otherItem.setSubItemShown(start_secret_chat, DialogObject.isEmpty(getMessagesController().isUserContactBlocked(userId)));
+                    if (!org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.SECRET_CHAT)) {
+                        otherItem.addSubItem(start_secret_chat, R.drawable.msg_secret, LocaleController.getString(R.string.StartEncryptedChat));
+                        otherItem.setSubItemShown(start_secret_chat, DialogObject.isEmpty(getMessagesController().isUserContactBlocked(userId)));
+                    }
 
                     if (userInfo != null) {
                         otherItem.addSubItem(enable_no_forwards, R.drawable.menu_share_off_24, getString(R.string.DisableSharing));

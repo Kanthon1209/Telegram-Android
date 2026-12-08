@@ -4004,6 +4004,10 @@ public class ChatActivity extends BaseFragment implements
                         updateTopPanel(true);
                     }
                 } else if (id == call || id == video_call) {
+                    if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL)) {
+                        org.telegram.messenger.kgram.KgramUnavailable.show(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL);
+                        return;
+                    }
                     if (currentUser != null && getParentActivity() != null) {
                         VoIPHelper.startCall(currentUser, id == video_call, userInfo != null && userInfo.video_calls_available, getParentActivity(), getMessagesController().getUserFull(currentUser.id), getAccountInstance());
                     }
@@ -4250,7 +4254,7 @@ public class ChatActivity extends BaseFragment implements
                 audioCallIconItem = menu.lazilyAddItem(call, R.drawable.call, themeDelegate);
                 audioCallIconItem.setContentDescription(LocaleController.getString(R.string.Call));
                 userFull = getMessagesController().getUserFull(currentUser.id);
-                if (userFull != null && userFull.phone_calls_available) {
+                if (kgramDirectCallEntryVisible(userFull)) {
                     showAudioCallAsIcon = !inPreviewMode;
                     audioCallIconItem.setVisibility(View.VISIBLE);
                 } else {
@@ -4390,9 +4394,9 @@ public class ChatActivity extends BaseFragment implements
             if (currentUser != null && chatMode != MODE_SAVED) {
                 headerItem.lazilyAddSubItem(call, R.drawable.msg_callback, LocaleController.getString(R.string.Call));
                 headerItem.lazilyAddSubItem(video_call, R.drawable.msg_videocall, LocaleController.getString(R.string.VideoCall));
-                if (userFull != null && userFull.phone_calls_available) {
+                if (kgramDirectCallEntryVisible(userFull)) {
                     headerItem.showSubItem(call);
-                    if (userFull.video_calls_available) {
+                    if (kgramDirectVideoCallEntryVisible(userFull)) {
                         headerItem.showSubItem(video_call);
                     } else {
                         headerItem.hideSubItem(video_call);
@@ -14132,6 +14136,10 @@ public class ChatActivity extends BaseFragment implements
     }
 
     private void openAttachMenu() {
+        if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.IMAGE)) {
+            org.telegram.messenger.kgram.KgramUnavailable.show(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.IMAGE);
+            return;
+        }
         if (getParentActivity() == null || chatActivityEnterView != null && !TextUtils.isEmpty(chatActivityEnterView.getSlowModeTimer())) {
             return;
         }
@@ -14159,6 +14167,10 @@ public class ChatActivity extends BaseFragment implements
     }
 
     public void openAttachMenuForCreatingSticker() {
+        if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.STICKER)) {
+            org.telegram.messenger.kgram.KgramUnavailable.show(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.STICKER);
+            return;
+        }
         ContentPreviewViewer.getInstance().setStickerSetForCustomSticker(null);
         if (getParentActivity() == null) {
             return;
@@ -19072,10 +19084,19 @@ public class ChatActivity extends BaseFragment implements
                 }
                 if (headerItem != null) {
                     TLRPC.UserFull userInfo = getCurrentUserInfo();
-                    if (showAudioCallAsIcon) {
+                    if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL)) {
                         headerItem.hideSubItem(call);
-                    } else if (userInfo != null && userInfo.phone_calls_available) {
+                        headerItem.hideSubItem(video_call);
+                    } else if (showAudioCallAsIcon) {
+                        headerItem.hideSubItem(call);
+                        if (kgramDirectVideoCallEntryVisible(userInfo)) {
+                            headerItem.showSubItem(video_call, true);
+                        }
+                    } else if (kgramDirectCallEntryVisible(userInfo)) {
                         headerItem.showSubItem(call, true);
+                        if (kgramDirectVideoCallEntryVisible(userInfo)) {
+                            headerItem.showSubItem(video_call, true);
+                        }
                     }
                 }
                 globalIgnoreLayout = false;
@@ -24811,8 +24832,16 @@ public class ChatActivity extends BaseFragment implements
                     }
                 }
                 if (headerItem != null) {
-                    showAudioCallAsIcon = userInfo.phone_calls_available && !inPreviewMode;
-                    if (userInfo.phone_calls_available) {
+                    boolean kgramHideCalls = org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL);
+                    boolean kgramCallEntry = kgramDirectCallEntryVisible(userInfo);
+                    showAudioCallAsIcon = kgramCallEntry && !inPreviewMode;
+                    if (kgramHideCalls) {
+                        headerItem.hideSubItem(call);
+                        headerItem.hideSubItem(video_call);
+                        if (audioCallIconItem != null) {
+                            audioCallIconItem.setVisibility(View.GONE);
+                        }
+                    } else if (kgramCallEntry) {
                         if (showAudioCallAsIcon) {
                             if (audioCallIconItem != null) {
                                 View item = audioCallIconItem.createView();
@@ -24825,7 +24854,7 @@ public class ChatActivity extends BaseFragment implements
                         } else {
                             headerItem.showSubItem(call, true);
                         }
-                        if (userInfo.video_calls_available) {
+                        if (kgramDirectVideoCallEntryVisible(userInfo)) {
                             headerItem.showSubItem(video_call, true);
                         } else {
                             headerItem.hideSubItem(video_call);
@@ -30598,12 +30627,50 @@ public class ChatActivity extends BaseFragment implements
         super.dismissCurrentDialog();
     }
 
+    /**
+     * kgram: 1:1 call entry visible? OpenIM + LiveKit always offers it for another
+     * real user, even without a Telegram UserFull; otherwise Telegram's
+     * UserFull.phone_calls_available decides. Clicking still goes through
+     * VoIPHelper.startCall -> KgramLiveKitCalls (never MTProto in OpenIM mode).
+     */
+    private boolean kgramDirectCallEntryVisible(TLRPC.UserFull kgramUserFull) {
+        return org.telegram.messenger.kgram.KgramLiveKitPolicy.directCallEntryVisible(
+                org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH,
+                org.telegram.messenger.kgram.KgramServerConfig.ENABLE_LIVEKIT_1V1,
+                org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL),
+                currentUser != null,
+                kgramDirectCallPeerExcluded(),
+                kgramUserFull != null && kgramUserFull.phone_calls_available);
+    }
+
+    private boolean kgramDirectVideoCallEntryVisible(TLRPC.UserFull kgramUserFull) {
+        return org.telegram.messenger.kgram.KgramLiveKitPolicy.directVideoCallEntryVisible(
+                org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH,
+                org.telegram.messenger.kgram.KgramServerConfig.ENABLE_LIVEKIT_1V1,
+                org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL),
+                currentUser != null,
+                kgramDirectCallPeerExcluded(),
+                kgramUserFull != null && kgramUserFull.phone_calls_available,
+                kgramUserFull != null && kgramUserFull.video_calls_available);
+    }
+
+    private boolean kgramDirectCallPeerExcluded() {
+        if (currentUser == null || currentEncryptedChat != null || chatMode == MODE_SAVED) {
+            return true;
+        }
+        return UserObject.isUserSelf(currentUser)
+                || UserObject.isBot(currentUser)
+                || UserObject.isDeleted(currentUser)
+                || UserObject.isReplyUser(currentUser)
+                || UserObject.isService(currentUser.id);
+    }
+
     @Override
     public void setInPreviewMode(boolean value) {
         super.setInPreviewMode(value);
         if (currentUser != null && audioCallIconItem != null) {
             TLRPC.UserFull userFull = getMessagesController().getUserFull(currentUser.id);
-            if (userFull != null && userFull.phone_calls_available) {
+            if (kgramDirectCallEntryVisible(userFull)) {
                 showAudioCallAsIcon = !inPreviewMode;
                 audioCallIconItem.setVisibility(View.VISIBLE);
             } else {

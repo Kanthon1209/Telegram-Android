@@ -1939,6 +1939,10 @@ public class SecretChatHelper extends BaseController {
     }
 
     public void startSecretChat(Context context, TLRPC.User user) {
+        if (org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.SECRET_CHAT)) {
+            org.telegram.messenger.kgram.KgramUnavailable.show(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.SECRET_CHAT);
+            return;
+        }
         if (user == null || context == null) {
             return;
         }

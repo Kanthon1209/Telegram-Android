@@ -587,6 +587,23 @@ public class ContactsAdapter extends RecyclerListView.SectionsAdapter {
                     textCell.setColors(Theme.key_telegram_color_text, Theme.key_telegram_color_text);
                 }
                 if (section == 0) {
+                    boolean hideGroup = !needPhonebook && !isAdmin && position == 0
+                            && org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.GROUP);
+                    boolean hideChannel = !needPhonebook && !isAdmin && position == 1
+                            && org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CHANNEL);
+                    boolean hideCalls = needPhonebook && position == 1
+                            && org.telegram.messenger.kgram.KgramFeaturePolicy.shouldHide(org.telegram.messenger.kgram.KgramFeaturePolicy.Feature.CALL_LOG);
+                    if (hideGroup || hideChannel || hideCalls) {
+                        textCell.setVisibility(android.view.View.GONE);
+                        textCell.setLayoutParams(new RecyclerView.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0));
+                        return;
+                    }
+                    textCell.setVisibility(android.view.View.VISIBLE);
+                    android.view.ViewGroup.LayoutParams restored = textCell.getLayoutParams();
+                    if (restored != null && restored.height == 0) {
+                        restored.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+                        textCell.setLayoutParams(restored);
+                    }
                     if (needPhonebook) {
                         if (position == 0) {
                             textCell.setTextAndValueAndColorfulIcon(getString(R.string.InviteFriends), "", false, R.drawable.settings_invite, 0xFF1CA5ED, 0xFF1488E1, false);
