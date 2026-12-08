@@ -7,8 +7,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Minimal protobuf decoder for OpenIM WS push payload ({@code sdkws.PushMessages}).
- * Enough to extract text MsgData + hasReadSeq notifications without a full protoc dependency.
+ * Minimal protobuf codec for OpenIM WS payloads ({@code sdkws.MsgData}, {@code PushMessages},
+ * {@code msg.SendMsgResp}) without a full protoc dependency.
  */
 public final class OpenIMProtoLite {
     private OpenIMProtoLite() {}
@@ -323,6 +323,162 @@ public final class OpenIMProtoLite {
             return a;
         }
         return null;
+    }
+
+
+    public static final int MSG_FROM_USER = 100;
+    public static final int SESSION_SINGLE = 1;
+    public static final int SESSION_WRITE_GROUP = 2;
+    public static final int SESSION_GROUP = 3; // ReadGroupChatType / super group
+    public static final int STATUS_SENDING = 1;
+
+    /** Official SendMsgResp fields (no seq). */
+    public static final class SendAck {
+        public String serverMsgID;
+        public String clientMsgID;
+        public long sendTime;
+    }
+
+    /**
+     * Encode a 1:1 text {@code sdkws.MsgData} for WSSendMsg (reqIdentifier=1003).
+     * Content is UTF-8 JSON {@code {"content":"..."}}.
+     */
+    public static byte[] encodeTextMsgData(String sendID, String recvID, String clientMsgID,
+                                           String senderNickname, int senderPlatformID, String text) {
+        return encodeTextMsgData(sendID, recvID, null, clientMsgID, senderNickname,
+                senderPlatformID, SESSION_SINGLE, text);
+    }
+
+    /**
+     * Encode text MsgData for single or group. Group uses sessionType=3 and groupID
+     * (field 3); recvID may be empty for groups.
+     */
+    public static byte[] encodeTextMsgData(String sendID, String recvID, String groupID,
+                                           String clientMsgID, String senderNickname,
+                                           int senderPlatformID, int sessionType, String text) {
+        if (sendID == null) sendID = "";
+        if (recvID == null) recvID = "";
+        if (groupID == null) groupID = "";
+        if (clientMsgID == null) clientMsgID = "";
+        if (senderNickname == null) senderNickname = "";
+        if (text == null) text = "";
+        if (sessionType <= 0) sessionType = SESSION_SINGLE;
+        long now = System.currentTimeMillis();
+        String contentJson;
+        try {
+            contentJson = new JSONObject().put("content", text).toString();
+        } catch (Exception e) {
+            contentJson = "{\"content\":\"\"}";
+        }
+        Writer w = new Writer(256);
+        w.writeString(1, sendID);
+        if (recvID.length() > 0) {
+            w.writeString(2, recvID);
+        }
+        if (groupID.length() > 0) {
+            w.writeString(3, groupID);
+        }
+        w.writeString(4, clientMsgID);
+        w.writeInt32(6, senderPlatformID);
+        w.writeString(7, senderNickname);
+        w.writeInt32(9, sessionType);
+        w.writeInt32(10, MSG_FROM_USER);
+        w.writeInt32(11, CONTENT_TEXT);
+        w.writeBytes(12, contentJson.getBytes(StandardCharsets.UTF_8));
+        w.writeInt64(15, now);
+        w.writeInt64(16, now);
+        w.writeInt32(17, STATUS_SENDING);
+        return w.toByteArray();
+    }
+
+    public static SendAck decodeSendMsgResp(byte[] raw) {
+        SendAck ack = new SendAck();
+        if (raw == null || raw.length == 0) {
+            return ack;
+        }
+        Reader r = new Reader(raw, 0, raw.length);
+        while (r.hasMore()) {
+            int tag = r.readVarint32();
+            int field = tag >>> 3;
+            int wire = tag & 7;
+            try {
+                if (wire == 2) {
+                    String s = r.readString();
+                    if (field == 1) ack.serverMsgID = s;
+                    else if (field == 2) ack.clientMsgID = s;
+                } else if (wire == 0) {
+                    long v = r.readVarint64();
+                    if (field == 3) ack.sendTime = v;
+                } else {
+                    r.skip(wire);
+                }
+            } catch (Exception e) {
+                break;
+            }
+        }
+        return ack;
+    }
+
+    private static final class Writer {
+        private byte[] buf;
+        private int pos;
+
+        Writer(int cap) {
+            buf = new byte[Math.max(64, cap)];
+            pos = 0;
+        }
+
+        byte[] toByteArray() {
+            byte[] out = new byte[pos];
+            System.arraycopy(buf, 0, out, 0, pos);
+            return out;
+        }
+
+        void writeString(int field, String value) {
+            if (value == null) value = "";
+            writeBytes(field, value.getBytes(StandardCharsets.UTF_8));
+        }
+
+        void writeBytes(int field, byte[] value) {
+            if (value == null) value = new byte[0];
+            writeVarint((field << 3) | 2);
+            writeVarint(value.length);
+            ensure(value.length);
+            System.arraycopy(value, 0, buf, pos, value.length);
+            pos += value.length;
+        }
+
+        void writeInt32(int field, int value) {
+            writeVarint((field << 3) | 0);
+            writeVarint(value & 0xffffffffL);
+        }
+
+        void writeInt64(int field, long value) {
+            writeVarint((field << 3) | 0);
+            writeVarint(value);
+        }
+
+        void writeVarint(long value) {
+            while (true) {
+                if ((value & ~0x7fL) == 0) {
+                    ensure(1);
+                    buf[pos++] = (byte) value;
+                    return;
+                }
+                ensure(1);
+                buf[pos++] = (byte) ((value & 0x7f) | 0x80);
+                value >>>= 7;
+            }
+        }
+
+        void ensure(int more) {
+            if (pos + more <= buf.length) return;
+            int n = buf.length;
+            while (n < pos + more) n *= 2;
+            byte[] nb = new byte[n];
+            System.arraycopy(buf, 0, nb, 0, pos);
+            buf = nb;
+        }
     }
 
     private static final class Reader {

@@ -165,7 +165,7 @@ public final class KgramLiveKitCalls {
             String nick = KgramSession.nickname(app);
             String me = KgramSession.userID(app);
             String text = KgramLiveKitPolicy.buildInviteText(room, video, me);
-            OpenIMImClient.sendTextAsync(imToken, peer, nick, text, result -> {
+            OpenIMImClient.sendTextAsync(imToken, me, peer, nick, text, null, result -> {
                 if (result == null || !result.ok()) {
                     FileLog.e("kgram livekit invite send failed err="
                             + (result != null ? result.errCode + " " + result.errMsg : "null"));

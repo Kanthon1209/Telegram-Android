@@ -883,6 +883,7 @@ public final class KgramTgBridge {
         NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.didReceiveNewMessages, dialogId, arr, false, 0);
 
         final String token = KgramSession.imToken(ctx);
+        ensureWebSocket();
         // friendVerify: confirm mutual friendship before send. requestFriend is only a
         // side-effect for non-friends and must not be treated as send authorization.
         OpenIMImClient.isFriendAsync(me, peer, token, friendRes -> {
@@ -914,7 +915,7 @@ public final class KgramTgBridge {
                 }));
                 return;
             }
-            OpenIMImClient.sendTextAsync(token, peer, nick, textMsg, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
+            OpenIMImClient.sendTextAsync(token, me, peer, nick, textMsg, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
                     MessagesController mc = MessagesController.getInstance(account);
                     if (!result.ok()) {
                         // Keep the same bubble; flip to error in-place (no delete+re-add pop).

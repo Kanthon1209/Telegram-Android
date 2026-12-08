@@ -18,5 +18,5 @@ javac --release 17 -encoding UTF-8 -d "$OUT" \
   "$ROOT/kgram-auth-tests/KgramLiveKitPolicyTest.java"
 java -cp "$OUT" KgramAuthPolicyTest "$ROOT"
 java -cp "$OUT" KgramTokenPolicyTest
-java -cp "$OUT" KgramSendPolicyTest
+java -cp "$OUT" KgramSendPolicyTest "$ROOT"
 java -cp "$OUT" KgramLiveKitPolicyTest
