@@ -288,7 +288,7 @@ public class KgramChatActivity extends FragmentActivity {
                 return;
             }
             StringBuilder fp = new StringBuilder();
-            for (OpenIMImClient.ChatMessage m : result.data) {
+            for (OpenIMImClient.ChatMessage m : result.data.messages) {
                 fp.append(m.serverMsgID).append(':').append(m.seq).append(';');
             }
             String next = fp.toString();
@@ -297,7 +297,7 @@ public class KgramChatActivity extends FragmentActivity {
             }
             lastFingerprint = next;
             messages.clear();
-            messages.addAll(result.data);
+            messages.addAll(result.data.messages);
             adapter.notifyDataSetChanged();
             if (!messages.isEmpty()) {
                 listView.scrollToPosition(messages.size() - 1);
