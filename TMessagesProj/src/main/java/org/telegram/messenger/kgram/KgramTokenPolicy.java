@@ -21,7 +21,25 @@ public final class KgramTokenPolicy {
     public static final int ERR_TOKEN_KICKED = 1506;
     public static final int ERR_TOKEN_NOT_EXIST = 1507;
 
+    /**
+     * Master switch for the automatic "token expired/invalid -> clear session
+     * and jump back to the login screen" behaviour. Turned OFF per product
+     * request: a 401 / 1501-1507 response (or a WS kick) is only logged and the
+     * stored session is kept. User-initiated logout is not affected.
+     */
+    public static final boolean AUTO_RELOGIN_ON_TOKEN_EXPIRY_ENABLED = false;
+
+    public static boolean isTokenAuthError(int errCode) {
+        if (errCode == ERR_GATEWAY_UNAUTHORIZED) {
+            return true;
+        }
+        return errCode >= ERR_TOKEN_EXPIRED && errCode <= ERR_TOKEN_NOT_EXIST;
+    }
+
     public static boolean requiresReLogin(int errCode) {
+        if (!AUTO_RELOGIN_ON_TOKEN_EXPIRY_ENABLED) {
+            return false;
+        }
         if (errCode == ERR_GATEWAY_UNAUTHORIZED) {
             return true;
         }

@@ -21,12 +21,21 @@ public final class KgramSessionExpiry {
 
     private KgramSessionExpiry() {}
 
+    /** Diagnostics only: token auth error seen, but auto re-login is disabled. */
+    private static void logIgnored(int errCode) {
+        if (KgramTokenPolicy.isTokenAuthError(errCode)) {
+            FileLog.d("kgram: token auth error errCode=" + errCode
+                    + " ignored; auto re-login disabled, session kept");
+        }
+    }
+
     public static void resetAfterLogin() {
         handling.set(false);
     }
 
     public static void handleFromBackground(int errCode) {
         if (!KgramTokenPolicy.requiresReLogin(errCode)) {
+            logIgnored(errCode);
             return;
         }
         try {
@@ -38,6 +47,7 @@ public final class KgramSessionExpiry {
 
     public static void forceReLogin(int errCode) {
         if (!KgramTokenPolicy.requiresReLogin(errCode)) {
+            logIgnored(errCode);
             return;
         }
         if (!handling.compareAndSet(false, true)) {

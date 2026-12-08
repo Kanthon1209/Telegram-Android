@@ -330,7 +330,11 @@ public final class OpenIMWebSocket {
                     return;
                 }
                 int payloadErr = obj.optInt("errCode", 0);
-                if (KgramTokenPolicy.requiresReLogin(payloadErr)) {
+                if (KgramTokenPolicy.isTokenAuthError(payloadErr)
+                        && !KgramTokenPolicy.requiresReLogin(payloadErr)) {
+                    elog("ws auth error errCode=" + payloadErr
+                            + " ignored; auto re-login disabled, ws kept", null);
+                } else if (KgramTokenPolicy.requiresReLogin(payloadErr)) {
                     elog("ws auth expired errCode=" + payloadErr, null);
                     running = false;
                     KgramSessionExpiry.handleFromBackground(payloadErr);
@@ -341,6 +345,10 @@ public final class OpenIMWebSocket {
                     return;
                 }
                 int reqId = obj.optInt("reqIdentifier", 0);
+                if (reqId == WS_KICK && !KgramTokenPolicy.requiresReLogin(KgramTokenPolicy.ERR_TOKEN_KICKED)) {
+                    elog("kicked ignored; auto re-login disabled, ws kept", null);
+                    return;
+                }
                 if (reqId == WS_KICK) {
                     elog("kicked", null);
                     running = false;
