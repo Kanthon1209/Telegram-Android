@@ -61,6 +61,10 @@ public final class KgramMessageCache {
                 o.put("sendTime", m.sendTime);
                 o.put("contentType", m.contentType);
                 o.put("seq", m.seq);
+                o.put("pictureUrl", nullToEmpty(m.pictureUrl));
+                o.put("pictureWidth", m.pictureWidth);
+                o.put("pictureHeight", m.pictureHeight);
+                o.put("contentJson", nullToEmpty(m.contentJson));
                 arr.put(o);
             }
             JSONObject root = new JSONObject();
@@ -156,6 +160,10 @@ public final class KgramMessageCache {
                 m.sendTime = o.optLong("sendTime", 0);
                 m.contentType = o.optInt("contentType", OpenIMProtoLite.CONTENT_TEXT);
                 m.seq = o.optLong("seq", 0);
+                m.pictureUrl = emptyToNull(o.optString("pictureUrl", null));
+                m.pictureWidth = o.optInt("pictureWidth", 0);
+                m.pictureHeight = o.optInt("pictureHeight", 0);
+                m.contentJson = emptyToNull(o.optString("contentJson", null));
                 out.add(m);
             }
             return out;
@@ -179,6 +187,10 @@ public final class KgramMessageCache {
         id.recvID = m.recvID;
         id.senderNickname = m.senderNickname;
         id.contentType = m.contentType;
+        id.pictureUrl = m.pictureUrl;
+        id.pictureWidth = m.pictureWidth;
+        id.pictureHeight = m.pictureHeight;
+        id.contentJson = m.contentJson;
         return id;
     }
 
@@ -196,6 +208,10 @@ public final class KgramMessageCache {
         m.recvID = id.recvID;
         m.senderNickname = id.senderNickname;
         m.contentType = id.contentType != 0 ? id.contentType : OpenIMProtoLite.CONTENT_TEXT;
+        m.pictureUrl = id.pictureUrl;
+        m.pictureWidth = id.pictureWidth;
+        m.pictureHeight = id.pictureHeight;
+        m.contentJson = id.contentJson;
         return m;
     }
 

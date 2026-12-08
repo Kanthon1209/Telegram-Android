@@ -27,6 +27,10 @@ public final class KgramReadDedupPolicy {
         public String recvID;
         public String senderNickname;
         public int contentType;
+        public String pictureUrl;
+        public int pictureWidth;
+        public int pictureHeight;
+        public String contentJson;
 
         public IdentityMsg() {}
 
@@ -113,6 +117,18 @@ public final class KgramReadDedupPolicy {
         if (out.contentType == 0 && donor.contentType != 0) {
             out.contentType = donor.contentType;
         }
+        if ((out.pictureUrl == null || out.pictureUrl.length() == 0) && donor.pictureUrl != null && donor.pictureUrl.length() > 0) {
+            out.pictureUrl = donor.pictureUrl;
+        }
+        if (out.pictureWidth <= 0 && donor.pictureWidth > 0) {
+            out.pictureWidth = donor.pictureWidth;
+        }
+        if (out.pictureHeight <= 0 && donor.pictureHeight > 0) {
+            out.pictureHeight = donor.pictureHeight;
+        }
+        if ((out.contentJson == null || out.contentJson.length() == 0) && donor.contentJson != null && donor.contentJson.length() > 0) {
+            out.contentJson = donor.contentJson;
+        }
         return out;
     }
 
@@ -128,6 +144,10 @@ public final class KgramReadDedupPolicy {
         c.recvID = m.recvID;
         c.senderNickname = m.senderNickname;
         c.contentType = m.contentType;
+        c.pictureUrl = m.pictureUrl;
+        c.pictureWidth = m.pictureWidth;
+        c.pictureHeight = m.pictureHeight;
+        c.contentJson = m.contentJson;
         return c;
     }
 
