@@ -259,6 +259,13 @@ public class GroupCreateActivity extends BaseFragment implements NotificationCen
 
     @Override
     public boolean onFragmentCreate() {
+        org.telegram.messenger.kgram.KgramFeaturePolicy.Feature blocked =
+                org.telegram.messenger.kgram.KgramFeaturePolicy.blockedGroupCreate(
+                        isAlwaysShare || isNeverShare, addToGroup, isCall, chatType);
+        if (blocked != null) {
+            org.telegram.messenger.kgram.KgramUnavailable.show(blocked);
+            return false;
+        }
         getNotificationCenter().addWeakObserver(this, NotificationCenter.contactsDidLoad);
         getNotificationCenter().addWeakObserver(this, NotificationCenter.updateInterfaces);
         getNotificationCenter().addWeakObserver(this, NotificationCenter.chatDidCreated);

@@ -156,4 +156,64 @@ public final class KgramLiveKitPolicy {
         }
         return json.substring(p, end);
     }
+
+    /**
+     * Whether the 1:1 call entry (chat header call icon, chat ⋮ menu call / video
+     * call, profile call / video buttons) should be offered.
+     *
+     * <p>Telegram only shows it when {@code UserFull.phone_calls_available} is set,
+     * and OpenIM-bridged users never get a Telegram {@code UserFull}. So in OpenIM
+     * mode with LiveKit 1:1 enabled, a 1:1 chat with another real user always offers
+     * the entry: the click goes through {@code VoIPHelper.startCall}, which routes to
+     * {@link KgramLiveKitCalls} and never to MTProto.
+     *
+     * <p>Official Telegram builds ({@code openImAuth == false}) and builds with
+     * LiveKit off keep the Telegram rule unchanged.
+     *
+     * @param openImAuth          {@code KgramServerConfig.USE_OPENIM_AUTH}
+     * @param liveKitEnabled      {@code KgramServerConfig.ENABLE_LIVEKIT_1V1}
+     * @param callEntryHidden     {@code KgramFeaturePolicy.shouldHide(Feature.CALL)}
+     * @param oneToOneUser        the peer is a user (not a group / channel)
+     * @param excludedPeer        self / saved messages, bots, deleted or service users,
+     *                            secret chats: never forced on
+     * @param tgCallsAvailable    Telegram's own {@code userFull != null && userFull.phone_calls_available}
+     */
+    public static boolean directCallEntryVisible(
+            boolean openImAuth,
+            boolean liveKitEnabled,
+            boolean callEntryHidden,
+            boolean oneToOneUser,
+            boolean excludedPeer,
+            boolean tgCallsAvailable) {
+        if (callEntryHidden) {
+            return false;
+        }
+        if (openImAuth && liveKitEnabled && oneToOneUser && !excludedPeer) {
+            return true;
+        }
+        return tgCallsAvailable;
+    }
+
+    /**
+     * Video-call entry of the same 1:1 surfaces. LiveKit 1:1 supports video, so the
+     * OpenIM override also offers video; otherwise Telegram's
+     * {@code userFull.video_calls_available} decides, and only alongside the audio entry.
+     */
+    public static boolean directVideoCallEntryVisible(
+            boolean openImAuth,
+            boolean liveKitEnabled,
+            boolean callEntryHidden,
+            boolean oneToOneUser,
+            boolean excludedPeer,
+            boolean tgCallsAvailable,
+            boolean tgVideoCallsAvailable) {
+        if (!directCallEntryVisible(openImAuth, liveKitEnabled, callEntryHidden,
+                oneToOneUser, excludedPeer, tgCallsAvailable)) {
+            return false;
+        }
+        if (openImAuth && liveKitEnabled && oneToOneUser && !excludedPeer) {
+            return true;
+        }
+        return tgVideoCallsAvailable;
+    }
 }
