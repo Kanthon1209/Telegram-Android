@@ -60,6 +60,10 @@ public final class KgramSession {
 
     public static void save(Context ctx, String areaCode, String phoneNumber, String nickname,
                             String userID, String imToken, String chatToken) {
+        // Keep faceURL across re-login for the same OpenIM user so avatars can paint before refresh.
+        String prevUser = prefs(ctx).getString("userID", "");
+        String prevFace = prefs(ctx).getString("faceURL", "");
+        String keepFace = (userID != null && userID.equals(prevUser) && prevFace != null) ? prevFace : "";
         prefs(ctx).edit()
                 .putString("userID", userID)
                 .putString("imToken", imToken)
@@ -67,7 +71,7 @@ public final class KgramSession {
                 .putString("areaCode", areaCode != null ? areaCode : "")
                 .putString("phoneNumber", phoneNumber != null ? phoneNumber : "")
                 .putString("nickname", nickname != null ? nickname : "")
-                .putString("faceURL", "")
+                .putString("faceURL", keepFace)
                 .putString("imApi", KgramServerConfig.IM_API)
                 .putString("imWs", KgramServerConfig.IM_WS)
                 .putString("chatApi", KgramServerConfig.CHAT_API)
