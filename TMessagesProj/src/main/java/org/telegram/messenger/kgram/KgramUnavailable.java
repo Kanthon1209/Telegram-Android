@@ -13,7 +13,11 @@ public final class KgramUnavailable {
     private KgramUnavailable() {}
 
     public static void show(KgramFeaturePolicy.Feature feature) {
-        final String message = KgramFeaturePolicy.unavailableMessage(feature);
+        showMessage(KgramFeaturePolicy.unavailableMessage(feature));
+    }
+
+    /** Toast a short explanation. Empty messages are ignored. */
+    public static void showMessage(String message) {
         if (message == null || message.length() == 0) {
             return;
         }
