@@ -44,6 +44,12 @@ public final class OpenIMWebSocket {
         void onPushMessages(OpenIMProtoLite.DecodedPush push);
         void onConnected();
         void onDisconnected(String reason);
+
+        /**
+         * Socket lifecycle changed. The UI should re-read {@link #phase()}
+         * rather than assume the gateway is up.
+         */
+        default void onConnectionPhase(KgramConnectionPolicy.Phase phase) {}
     }
 
     private static final OpenIMWebSocket INSTANCE = new OpenIMWebSocket();
@@ -62,6 +68,8 @@ public final class OpenIMWebSocket {
     private String token;
     private boolean running;
     private int backoffMs = 1000;
+    /** Real socket lifecycle. UI connection chrome reads this; MTProto does not. */
+    private volatile KgramConnectionPolicy.Phase phase = KgramConnectionPolicy.Phase.IDLE;
 
     private static final class PendingSend {
         final CountDownLatch latch = new CountDownLatch(1);
@@ -139,6 +147,57 @@ public final class OpenIMWebSocket {
 
     public void setListener(Listener listener) {
         this.listener = listener;
+        if (listener == null) {
+            return;
+        }
+        final Listener publishedListener = listener;
+        final KgramConnectionPolicy.Phase current = phase;
+        AndroidUtilities.runOnUIThread(() -> {
+            if (this.listener != publishedListener) {
+                return;
+            }
+            try {
+                publishedListener.onConnectionPhase(current);
+            } catch (Throwable t) {
+                elog("phase listener", t);
+            }
+        });
+    }
+
+    /** Current socket lifecycle. {@link KgramConnectionPolicy.Phase#IDLE} until {@link #start}. */
+    public KgramConnectionPolicy.Phase phase() {
+        return phase;
+    }
+
+    /**
+     * Publish a lifecycle change. Ignored when the socket is stopped, so a
+     * late reconnect callback cannot overwrite {@link KgramConnectionPolicy.Phase#STOPPED}.
+     */
+    private void setPhase(KgramConnectionPolicy.Phase next) {
+        if (next == null) {
+            return;
+        }
+        synchronized (lock) {
+            if (!running && next != KgramConnectionPolicy.Phase.STOPPED && next != KgramConnectionPolicy.Phase.IDLE) {
+                return;
+            }
+            if (phase == next) {
+                return;
+            }
+            phase = next;
+        }
+        final Listener l = listener;
+        if (l == null) {
+            return;
+        }
+        final KgramConnectionPolicy.Phase published = next;
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                l.onConnectionPhase(published);
+            } catch (Throwable t) {
+                elog("phase listener", t);
+            }
+        });
     }
 
     public void start(String userID, String imToken) {
@@ -153,14 +212,18 @@ public final class OpenIMWebSocket {
             this.running = true;
             this.backoffMs = 1000;
         }
+        setPhase(KgramConnectionPolicy.Phase.CONNECTING);
         cancelWorker(reconnectRunnable);
         postWorker(this::connectInternal, 0);
         dlog("start requested uid=" + userID);
     }
 
     public void stop() {
-        running = false;
         generation.incrementAndGet();
+        synchronized (lock) {
+            running = false;
+        }
+        setPhase(KgramConnectionPolicy.Phase.STOPPED);
         failAllPending("websocket stopped");
         cancelWorker(reconnectRunnable);
         cancelWorker(pingRunnable);
@@ -461,6 +524,7 @@ public final class OpenIMWebSocket {
         if (!running) {
             return;
         }
+        setPhase(KgramConnectionPolicy.Phase.CONNECTING);
         final String uid;
         final String tok;
         synchronized (lock) {
@@ -508,6 +572,7 @@ public final class OpenIMWebSocket {
                         }
                         dlog("connected");
                         backoffMs = 1000;
+                        setPhase(KgramConnectionPolicy.Phase.CONNECTED);
                         cancelWorker(pingRunnable);
                         postWorker(pingRunnable, 5000);
                         Listener l = listener;
@@ -668,6 +733,7 @@ public final class OpenIMWebSocket {
                 return;
             }
             dlog("reconnect: " + reason);
+            setPhase(KgramConnectionPolicy.Phase.RECONNECTING);
             failAllPending("websocket " + reason);
             cancelWorker(pingRunnable);
             Listener l = listener;
