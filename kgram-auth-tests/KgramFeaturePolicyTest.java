@@ -30,12 +30,12 @@ public final class KgramFeaturePolicyTest {
     }
 
     private static void testWiredFeaturesAreImplemented() {
-        Feature[] wired = { Feature.TEXT, Feature.IMAGE, Feature.VOICE, Feature.GROUP, Feature.CALL };
+        Feature[] wired = { Feature.TEXT, Feature.IMAGE, Feature.VOICE, Feature.FILE, Feature.GROUP, Feature.CALL };
         for (Feature f : wired) {
             assertTrue("wired feature hidden: " + f, KgramFeaturePolicy.isImplemented(f));
         }
         Feature[] hidden = {
-                Feature.FILE, Feature.VIDEO, Feature.STICKER,
+                Feature.VIDEO, Feature.STICKER,
                 Feature.LOCATION, Feature.POLL, Feature.CHANNEL,
                 Feature.SECRET_CHAT, Feature.CALL_LOG, Feature.GROUP_INVITE, Feature.OTHER
         };
@@ -51,6 +51,7 @@ public final class KgramFeaturePolicyTest {
         assertFalse("LiveKit 1:1 call buttons stay", KgramFeaturePolicy.shouldHide(Feature.CALL));
         assertFalse("OpenIM group entry stays", KgramFeaturePolicy.shouldHide(Feature.GROUP));
         assertFalse("voice note mic / record entry stays", KgramFeaturePolicy.shouldHide(Feature.VOICE));
+        assertFalse("file / document entry stays", KgramFeaturePolicy.shouldHide(Feature.FILE));
         assertTrue("round video notes stay hidden", KgramFeaturePolicy.shouldHide(Feature.VIDEO));
         assertTrue(KgramFeaturePolicy.shouldHide(Feature.SECRET_CHAT));
         assertTrue(KgramFeaturePolicy.shouldHide(Feature.CHANNEL));
@@ -70,8 +71,8 @@ public final class KgramFeaturePolicyTest {
     }
 
     private static void testMediaAndExtrasAreBlocked() {
-        assertEquals(Feature.FILE, send(true, 42L, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false));
-        assertEquals(Feature.FILE, send(true, 42L, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false));
+        assertNull("1:1 file document is wired", send(true, 42L, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false));
+        assertNull("1:1 path-as-file is wired", send(true, 42L, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false));
         assertNull("1:1 voice note is wired", send(true, 42L, false, false, false, true, false, true, false, false, false, false, false, false, false, false, false));
         assertNull("group voice note is wired", send(true, -100L, false, false, false, true, false, true, false, false, false, false, false, false, false, false, false));
         assertEquals("round video stays blocked even if flagged voice", Feature.VIDEO,
@@ -87,7 +88,7 @@ public final class KgramFeaturePolicyTest {
     private static void testGroupTextIsNotBlockedAndSecretEmptyAreBlocked() {
         assertNull("group text", send(true, -100L, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false));
         assertEquals(Feature.OTHER, send(true, 0L, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false));
-        assertEquals("group file still blocked", Feature.FILE,
+        assertNull("group file is wired",
                 send(true, -100L, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false));
         assertEquals(Feature.SECRET_CHAT, send(true, 99L, true, true, false, false, false, false, false, false, false, false, false, false, false, false, false));
         assertEquals(Feature.OTHER, send(true, 42L, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false));
@@ -107,7 +108,7 @@ public final class KgramFeaturePolicyTest {
     }
 
     private static void testMessagesAreChineseAndSpecific() {
-        assertTrue(KgramFeaturePolicy.unavailableMessage(Feature.FILE).contains("文件"));
+        assertEquals("file is wired: no toast", "", KgramFeaturePolicy.unavailableMessage(Feature.FILE));
         assertEquals("voice is wired: no toast", "", KgramFeaturePolicy.unavailableMessage(Feature.VOICE));
         assertTrue(KgramFeaturePolicy.unavailableMessage(Feature.VIDEO).contains("视频"));
         assertTrue(KgramFeaturePolicy.unavailableMessage(Feature.STICKER).contains("贴纸"));

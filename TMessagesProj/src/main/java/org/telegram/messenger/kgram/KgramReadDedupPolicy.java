@@ -35,6 +35,10 @@ public final class KgramReadDedupPolicy {
         public long voiceDurationSec;
         public long voiceSize;
         public String voiceType;
+        public String fileUrl;
+        public String fileName;
+        public long fileSize;
+        public String fileType;
 
         public IdentityMsg() {}
 
@@ -145,6 +149,18 @@ public final class KgramReadDedupPolicy {
         if ((out.voiceType == null || out.voiceType.length() == 0) && donor.voiceType != null && donor.voiceType.length() > 0) {
             out.voiceType = donor.voiceType;
         }
+        if ((out.fileUrl == null || out.fileUrl.length() == 0) && donor.fileUrl != null && donor.fileUrl.length() > 0) {
+            out.fileUrl = donor.fileUrl;
+        }
+        if ((out.fileName == null || out.fileName.length() == 0) && donor.fileName != null && donor.fileName.length() > 0) {
+            out.fileName = donor.fileName;
+        }
+        if (out.fileSize <= 0 && donor.fileSize > 0) {
+            out.fileSize = donor.fileSize;
+        }
+        if ((out.fileType == null || out.fileType.length() == 0) && donor.fileType != null && donor.fileType.length() > 0) {
+            out.fileType = donor.fileType;
+        }
         return out;
     }
 
@@ -168,6 +184,10 @@ public final class KgramReadDedupPolicy {
         c.voiceDurationSec = m.voiceDurationSec;
         c.voiceSize = m.voiceSize;
         c.voiceType = m.voiceType;
+        c.fileUrl = m.fileUrl;
+        c.fileName = m.fileName;
+        c.fileSize = m.fileSize;
+        c.fileType = m.fileType;
         return c;
     }
 

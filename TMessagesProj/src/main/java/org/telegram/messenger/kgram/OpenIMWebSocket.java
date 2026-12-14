@@ -337,6 +337,14 @@ public final class OpenIMWebSocket {
                 clientMsgID, timeoutMs, OpenIMProtoLite.CONTENT_VOICE);
     }
 
+    /** File (contentType=105) for single or group; same 1003 uplink as pictures / voice. */
+    public SendResult sendFileMessage(String recvID, String groupID, int sessionType,
+                                      String senderNickname, String fileContentJson,
+                                      String clientMsgID, long timeoutMs) {
+        return sendPictureMessage(recvID, groupID, sessionType, senderNickname, fileContentJson,
+                clientMsgID, timeoutMs, OpenIMProtoLite.CONTENT_FILE);
+    }
+
     public SendResult sendPictureMessage(String recvID, String groupID, int sessionType,
                                          String senderNickname, String pictureContentJson,
                                          String clientMsgID, long timeoutMs, int contentType) {

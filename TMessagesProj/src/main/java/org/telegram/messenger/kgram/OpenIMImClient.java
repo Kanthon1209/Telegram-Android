@@ -140,6 +140,11 @@ public final class OpenIMImClient {
         public long voiceDurationSec;
         public long voiceSize;
         public String voiceType;
+        /** OpenIM file URL (contentType=105); null otherwise. */
+        public String fileUrl;
+        public String fileName;
+        public long fileSize;
+        public String fileType;
     }
 
     /** pull_msg_by_seq window + pagination metadata (skip non-text holes). */
@@ -343,12 +348,16 @@ public final class OpenIMImClient {
             c.latestMsgContent = KgramMediaPolicy.VOICE_PLACEHOLDER;
         } else if (KgramMediaPolicy.isPicture(ct)) {
             c.latestMsgContent = KgramMediaPolicy.PICTURE_PLACEHOLDER;
+        } else if (KgramMediaPolicy.isFile(ct)) {
+            c.latestMsgContent = KgramMediaPolicy.FILE_PLACEHOLDER;
         } else {
             String extracted = extractText(lm);
             if (KgramMediaPolicy.looksLikeVoiceJson(extracted)) {
                 c.latestMsgContent = KgramMediaPolicy.VOICE_PLACEHOLDER;
             } else if (KgramMediaPolicy.looksLikePictureJson(extracted)) {
                 c.latestMsgContent = KgramMediaPolicy.PICTURE_PLACEHOLDER;
+            } else if (KgramMediaPolicy.looksLikeFileJson(extracted)) {
+                c.latestMsgContent = KgramMediaPolicy.FILE_PLACEHOLDER;
             } else {
                 c.latestMsgContent = extracted;
             }
@@ -768,8 +777,9 @@ public final class OpenIMImClient {
                             int contentType = o.optInt("contentType");
                             boolean picture = KgramMediaPolicy.isPicture(contentType);
                             boolean voice = KgramMediaPolicy.isVoice(contentType);
-                            if (contentType != OpenIMProtoLite.CONTENT_TEXT && !picture && !voice) {
-                                // Keep skipping other non-text for now (video/file…); holes still page.
+                            boolean file = KgramMediaPolicy.isFile(contentType);
+                            if (contentType != OpenIMProtoLite.CONTENT_TEXT && !picture && !voice && !file) {
+                                // Keep skipping other non-text for now (video…); holes still page.
                                 continue;
                             }
                             ChatMessage m = new ChatMessage();
@@ -795,6 +805,15 @@ public final class OpenIMImClient {
                                 m.voiceSize = v.dataSize;
                                 m.voiceType = v.soundType;
                                 m.text = KgramMediaPolicy.VOICE_PLACEHOLDER;
+                            } else if (file) {
+                                String rawContent = extractPullRawContent(o.opt("content"));
+                                m.contentJson = rawContent;
+                                KgramMediaPolicy.FileMsg f = KgramMediaPolicy.parseFile(rawContent);
+                                m.fileUrl = f.url;
+                                m.fileName = f.fileName;
+                                m.fileSize = f.fileSize;
+                                m.fileType = f.fileType;
+                                m.text = KgramMediaPolicy.FILE_PLACEHOLDER;
                             } else if (picture) {
                                 String rawContent = extractPullRawContent(o.opt("content"));
                                 m.contentJson = rawContent;
@@ -1134,6 +1153,101 @@ public final class OpenIMImClient {
             }
         });
     }
+
+    public static void sendFileAsync(String imToken, String sendID, String recvID, String groupID,
+                                     String senderNickname, String fileContentJson,
+                                     String clientMsgID, Callback<JSONObject> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(sendFile(imToken, sendID, recvID, groupID, senderNickname, fileContentJson, clientMsgID));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
+            }
+        });
+    }
+
+    /**
+     * Send file MsgData via official OpenIM WSS uplink (reqIdentifier=1003, contentType=105).
+     * Does not call admin send_msg. Group when groupID non-empty (sessionType=3).
+     */
+    public static ApiResult<JSONObject> sendFile(String imToken, String sendID, String recvID, String groupID,
+                                                 String senderNickname, String fileContentJson,
+                                                 String clientMsgID) throws Exception {
+        if (clientMsgID == null || clientMsgID.length() == 0) {
+            clientMsgID = UUID.randomUUID().toString();
+        }
+        if (sendID == null || sendID.length() == 0) {
+            return new ApiResult<>(-1, "sendID required", "", null, null);
+        }
+        boolean group = groupID != null && groupID.length() > 0;
+        if (!group && (recvID == null || recvID.length() == 0)) {
+            return new ApiResult<>(1001, "recvID required", "", null, null);
+        }
+        if (fileContentJson == null || fileContentJson.length() == 0) {
+            return new ApiResult<>(1001, "file content required", "", null, null);
+        }
+        OpenIMWebSocket ws = OpenIMWebSocket.getInstance();
+        restartWebSocketIfUserMismatch(ws, sendID);
+        if (!ws.isConnected()) {
+            ws.start(sendID, imToken);
+            for (int i = 0; i < 50 && !ws.isConnected(); i++) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        OpenIMWebSocket.SendResult sr = ws.sendFileMessage(group ? "" : recvID, group ? groupID : null,
+                group ? OpenIMProtoLite.SESSION_GROUP : OpenIMProtoLite.SESSION_SINGLE,
+                senderNickname, fileContentJson, clientMsgID, 0);
+        JSONObject data = sr.data != null ? sr.data : new JSONObject();
+        try {
+            if (!data.has("clientMsgID") || data.optString("clientMsgID").length() == 0) {
+                data.put("clientMsgID", clientMsgID);
+            }
+        } catch (Exception ignore) {
+        }
+        return new ApiResult<>(sr.errCode, sr.errMsg, "", data, data.toString());
+    }
+
+    /**
+     * Upload an arbitrary file to OpenIM object storage via the same /object/* form_data path
+     * used by pictures and voice.
+     */
+    public static ApiResult<String> uploadFile(File file, String objectName, String contentType, String imToken) throws Exception {
+        if (file == null || !file.exists() || file.length() <= 0) {
+            return new ApiResult<>(-1, "missing file", "", null, null);
+        }
+        String name = objectName;
+        if (name == null || name.length() == 0) {
+            name = "chat/file_" + System.currentTimeMillis() + "_" + (file.getName() != null ? file.getName() : "bin");
+        }
+        if (contentType == null || contentType.length() == 0) {
+            contentType = KgramMediaPolicy.mimeTypeForFileName(file.getName());
+        }
+        ApiResult<String> form = uploadViaFormData(file, name, contentType, imToken);
+        if (form.ok() && form.data != null && form.data.length() > 0) {
+            return form;
+        }
+        ApiResult<String> multi = uploadViaMultipart(file, name, contentType, imToken);
+        if (multi.ok()) {
+            return multi;
+        }
+        return form.errCode != 0 ? form : multi;
+    }
+
+    public static void uploadFileAsync(File file, String objectName, String contentType, String imToken, Callback<String> cb) {
+        EXEC.execute(() -> {
+            try {
+                cb.onDone(uploadFile(file, objectName, contentType, imToken));
+            } catch (Exception e) {
+                cb.onDone(new ApiResult<>(-1, e.getMessage(), "", null, null));
+            }
+        });
+    }
+
 
     /**
      * Upload an image file to OpenIM object storage (MinIO via /object/*). Returns public URL.

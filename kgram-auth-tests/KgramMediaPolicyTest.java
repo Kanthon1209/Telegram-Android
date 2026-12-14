@@ -1,7 +1,7 @@
 import org.telegram.messenger.kgram.KgramMediaPolicy;
 import org.telegram.messenger.kgram.OpenIMProtoLite;
 
-/** Offline unit tests for OpenIM picture (contentType=102) helpers. */
+/** Offline unit tests for OpenIM picture (102), voice (103), and file (105) helpers. */
 public class KgramMediaPolicyTest {
     public static void main(String[] args) {
         int failed = 0;
@@ -82,6 +82,48 @@ public class KgramMediaPolicyTest {
         byte[] praw = OpenIMProtoLite.encodePictureMsgData(
                 "u1", "u2", "cid-1", "nick", 2, json);
         failed += check("picture encode still 102", containsField11(praw, 102));
+
+
+        // ---- file (contentType=105, FileElem) ----
+        failed += check("isFile 105", KgramMediaPolicy.isFile(105));
+        failed += check("isFile proto", KgramMediaPolicy.isFile(OpenIMProtoLite.CONTENT_FILE));
+        failed += check("file not voice/picture", !KgramMediaPolicy.isFile(102) && !KgramMediaPolicy.isFile(103)
+                && !KgramMediaPolicy.isPicture(105) && !KgramMediaPolicy.isVoice(105));
+
+        String fjson = KgramMediaPolicy.buildFileContentJson("https://cdn.example/r.pdf", "report.pdf", 1048576, "pdf");
+        failed += check("file build sourceUrl", fjson.contains("\"sourceUrl\":\"https://cdn.example/r.pdf\""));
+        failed += check("file build fileName", fjson.contains("\"fileName\":\"report.pdf\""));
+        failed += check("looks like file", KgramMediaPolicy.looksLikeFileJson(fjson));
+        failed += check("file json not voice", !KgramMediaPolicy.looksLikeVoiceJson(fjson));
+        failed += check("file json not picture", !KgramMediaPolicy.looksLikePictureJson(fjson));
+        failed += check("voice json not file", !KgramMediaPolicy.looksLikeFileJson(vjson));
+        failed += check("picture json not file", !KgramMediaPolicy.looksLikeFileJson(json));
+
+        KgramMediaPolicy.FileMsg f = KgramMediaPolicy.parseFile(fjson);
+        failed += check("file parse url", "https://cdn.example/r.pdf".equals(f.url));
+        failed += check("file parse name", "report.pdf".equals(f.fileName));
+        failed += check("file parse size", f.fileSize == 1048576);
+        failed += check("file parse type", "pdf".equals(f.fileType));
+        failed += check("file ok", f.ok());
+
+        String fwrapped = "{\"fileElem\":" + fjson + "}";
+        failed += check("file unwrap fileElem", "https://cdn.example/r.pdf".equals(KgramMediaPolicy.parseFile(fwrapped).url));
+        String fwrapped2 = "{\"content\":" + org.json.JSONObject.quote(fjson) + "}";
+        failed += check("file unwrap content string", "https://cdn.example/r.pdf".equals(KgramMediaPolicy.parseFile(fwrapped2).url));
+
+        failed += check("file placeholder", KgramMediaPolicy.FILE_PLACEHOLDER.equals(
+                KgramMediaPolicy.displayText(105, "ignored")));
+        failed += check("mime pdf", "application/pdf".equals(KgramMediaPolicy.mimeTypeForFileName("a.pdf")));
+        failed += check("fileType label", "pdf".equals(KgramMediaPolicy.fileTypeLabel("a.pdf", null)));
+        failed += check("may send file mutual", KgramMediaPolicy.maySendFile(true));
+        failed += check("may not send file", !KgramMediaPolicy.maySendFile(false));
+
+        byte[] fraw = OpenIMProtoLite.encodeMediaMsgData(
+                "u1", "u2", null, "cid-f", "nick", 2, 1, OpenIMProtoLite.CONTENT_FILE, fjson);
+        failed += check("file encode non-empty", fraw != null && fraw.length > 10);
+        failed += check("file encode contentType 105", containsField11(fraw, 105));
+        failed += check("const align file", OpenIMProtoLite.CONTENT_FILE == 105
+                && KgramMediaPolicy.CONTENT_FILE == 105);
 
         if (failed > 0) {
             System.err.println("FAILED " + failed);

@@ -69,6 +69,10 @@ public final class KgramMessageCache {
                 o.put("voiceDurationSec", m.voiceDurationSec);
                 o.put("voiceSize", m.voiceSize);
                 o.put("voiceType", nullToEmpty(m.voiceType));
+                o.put("fileUrl", nullToEmpty(m.fileUrl));
+                o.put("fileName", nullToEmpty(m.fileName));
+                o.put("fileSize", m.fileSize);
+                o.put("fileType", nullToEmpty(m.fileType));
                 arr.put(o);
             }
             JSONObject root = new JSONObject();
@@ -172,6 +176,10 @@ public final class KgramMessageCache {
                 m.voiceDurationSec = o.optLong("voiceDurationSec", 0);
                 m.voiceSize = o.optLong("voiceSize", 0);
                 m.voiceType = emptyToNull(o.optString("voiceType", null));
+                m.fileUrl = emptyToNull(o.optString("fileUrl", null));
+                m.fileName = emptyToNull(o.optString("fileName", null));
+                m.fileSize = o.optLong("fileSize", 0);
+                m.fileType = emptyToNull(o.optString("fileType", null));
                 out.add(m);
             }
             return out;
@@ -203,6 +211,10 @@ public final class KgramMessageCache {
         id.voiceDurationSec = m.voiceDurationSec;
         id.voiceSize = m.voiceSize;
         id.voiceType = m.voiceType;
+        id.fileUrl = m.fileUrl;
+        id.fileName = m.fileName;
+        id.fileSize = m.fileSize;
+        id.fileType = m.fileType;
         return id;
     }
 
@@ -228,6 +240,10 @@ public final class KgramMessageCache {
         m.voiceDurationSec = id.voiceDurationSec;
         m.voiceSize = id.voiceSize;
         m.voiceType = id.voiceType;
+        m.fileUrl = id.fileUrl;
+        m.fileName = id.fileName;
+        m.fileSize = id.fileSize;
+        m.fileType = id.fileType;
         return m;
     }
 
