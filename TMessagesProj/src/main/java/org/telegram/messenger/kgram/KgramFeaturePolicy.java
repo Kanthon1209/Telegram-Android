@@ -13,9 +13,11 @@ package org.telegram.messenger.kgram;
  *       VoIPHelper routes them to LiveKit and blocks MTProto itself</li>
  *   <li>voice notes ({@link Feature#VOICE}): record → /object upload → WSS 1003 SoundElem
  *       (contentType=103); incoming / history voice renders as a Telegram voice bubble</li>
+ *   <li>file messages ({@link Feature#FILE}): document → /object upload → WSS 1003 FileElem
+ *       (contentType=105); incoming / history files render as Telegram document bubbles</li>
  * </ul>
  * Still hidden / disabled, as in the original hide strategy:
- * files, video (including round video notes), stickers, location, polls, channels, secret chats,
+ * video (including round video notes), stickers, location, polls, channels, secret chats,
  * Telegram invite-link join / invite links ({@link Feature#GROUP_INVITE}),
  * and the Telegram calls tab / recent calls / group-call creation
  * ({@link Feature#CALL_LOG}).
@@ -43,11 +45,12 @@ public final class KgramFeaturePolicy {
         OTHER
     }
 
-    /** Text (1:1 and group), pictures, voice notes, OpenIM groups, and LiveKit 1:1 calls are wired. */
+    /** Text (1:1 and group), pictures, voice notes, files, OpenIM groups, and LiveKit 1:1 calls are wired. */
     public static boolean isImplemented(Feature feature) {
         return feature == Feature.TEXT
                 || feature == Feature.IMAGE
                 || feature == Feature.VOICE
+                || feature == Feature.FILE
                 || feature == Feature.GROUP
                 || feature == Feature.CALL;
     }
@@ -66,8 +69,6 @@ public final class KgramFeaturePolicy {
             return "该功能尚未接入，暂不可用";
         }
         switch (feature) {
-            case FILE:
-                return "发送文件尚未接入，暂不可用";
             case VIDEO:
                 return "发送视频尚未接入，暂不可用";
             case STICKER:
@@ -87,6 +88,7 @@ public final class KgramFeaturePolicy {
             case TEXT:
             case IMAGE:
             case VOICE:
+            case FILE:
             case GROUP:
             case CALL:
                 return "";
@@ -156,7 +158,9 @@ public final class KgramFeaturePolicy {
             return Feature.POLL;
         }
         if (hasDocument || hasPath) {
-            return Feature.FILE;
+            // File messages are wired (OpenIM FileElem 105) — KgramTgBridge.sendFileOpenIM.
+            // Voice documents are already allowed above; remaining documents are files.
+            return null;
         }
         if (hasGame || hasStory || hasInvoice || hasRich) {
             return Feature.OTHER;

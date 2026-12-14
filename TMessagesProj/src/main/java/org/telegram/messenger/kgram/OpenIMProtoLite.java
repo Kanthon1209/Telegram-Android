@@ -17,6 +17,8 @@ public final class OpenIMProtoLite {
     public static final int CONTENT_PICTURE = 102;
     /** OpenIM SoundElem (voice note). */
     public static final int CONTENT_VOICE = 103;
+    /** OpenIM FileElem. */
+    public static final int CONTENT_FILE = 105;
     public static final int CONTENT_HAS_READ_RECEIPT = 2200;
 
     public static final class PushMsg {
@@ -136,6 +138,12 @@ public final class OpenIMProtoLite {
                         msg.contentType = CONTENT_VOICE;
                     }
                     out.messages.add(msg);
+                } else if (msg.contentType == CONTENT_FILE
+                        || (msg.contentType == 0 && KgramMediaPolicy.looksLikeFileJson(msg.content))) {
+                    if (msg.contentType == 0) {
+                        msg.contentType = CONTENT_FILE;
+                    }
+                    out.messages.add(msg);
                 } else if (msg.contentType == CONTENT_TEXT || (msg.content != null && msg.content.contains("\"content\""))) {
                     if (msg.contentType == 0) {
                         msg.contentType = CONTENT_TEXT;
@@ -149,6 +157,9 @@ public final class OpenIMProtoLite {
                         out.messages.add(msg);
                     } else if (KgramMediaPolicy.looksLikeVoiceJson(msg.content)) {
                         msg.contentType = CONTENT_VOICE;
+                        out.messages.add(msg);
+                    } else if (KgramMediaPolicy.looksLikeFileJson(msg.content)) {
+                        msg.contentType = CONTENT_FILE;
                         out.messages.add(msg);
                     } else {
                         String text = extractText(msg.content);
@@ -471,7 +482,7 @@ public final class OpenIMProtoLite {
 
     /**
      * Encode a media {@code sdkws.MsgData} with an explicit contentType
-     * (102 PictureElem, 103 SoundElem) for WSSendMsg. {@code contentJson} is the
+     * (102 PictureElem, 103 SoundElem, 105 FileElem) for WSSendMsg. {@code contentJson} is the
      * OpenIM element JSON and is sent verbatim.
      */
     public static byte[] encodeMediaMsgData(String sendID, String recvID, String groupID,

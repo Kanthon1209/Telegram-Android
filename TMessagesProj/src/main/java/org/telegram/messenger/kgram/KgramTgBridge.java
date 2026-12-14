@@ -1266,6 +1266,10 @@ public final class KgramTgBridge {
         if (isVoiceSendParams(params)) {
             return sendVoiceOpenIM(account, params);
         }
+        // File documents (non-voice / non-video / non-sticker) with a local path.
+        if (isFileSendParams(params)) {
+            return sendFileOpenIM(account, params);
+        }
         if (params.message == null || params.message.length() == 0) {
             return false;
         }
@@ -1646,6 +1650,179 @@ public final class KgramTgBridge {
         return true;
     }
 
+
+    /** Non-voice / non-video / non-sticker document with a local path → OpenIM FileElem (105). */
+    static boolean isFileSendParams(SendMessagesHelper.SendMessageParams params) {
+        if (params == null || params.document == null) {
+            return false;
+        }
+        if (params.photo != null || params.videoEditedInfo != null || params.poll != null
+                || params.game != null || params.location != null) {
+            return false;
+        }
+        if (isVoiceSendParams(params)) {
+            return false;
+        }
+        if (params.document.attributes != null) {
+            for (int i = 0; i < params.document.attributes.size(); i++) {
+                TLRPC.DocumentAttribute attr = params.document.attributes.get(i);
+                if (attr instanceof TLRPC.TL_documentAttributeVideo) {
+                    return false;
+                }
+                if (attr instanceof TLRPC.TL_documentAttributeSticker
+                        || attr instanceof TLRPC.TL_documentAttributeCustomEmoji) {
+                    return false;
+                }
+            }
+        }
+        return params.path != null && params.path.length() > 0;
+    }
+
+    private static String fileNameFromParams(SendMessagesHelper.SendMessageParams params, String path) {
+        if (params != null && params.document != null && params.document.attributes != null) {
+            for (int i = 0; i < params.document.attributes.size(); i++) {
+                TLRPC.DocumentAttribute attr = params.document.attributes.get(i);
+                if (attr instanceof TLRPC.TL_documentAttributeFilename) {
+                    String n = ((TLRPC.TL_documentAttributeFilename) attr).file_name;
+                    if (n != null && n.length() > 0) return n;
+                }
+            }
+        }
+        if (path != null) {
+            int slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+            if (slash >= 0 && slash + 1 < path.length()) return path.substring(slash + 1);
+            return path;
+        }
+        return "file";
+    }
+
+    /** Upload local file to OpenIM object store, then send FileElem (contentType=105) over WSS 1003. */
+    public static boolean sendFileOpenIM(final int account, final SendMessagesHelper.SendMessageParams params) {
+        Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+        if (!enabled(ctx) || params == null || params.peer == 0) {
+            return false;
+        }
+        final String path = params.path;
+        if (path == null || path.length() == 0) {
+            FileLog.e("kgram file send missing local path");
+            return false;
+        }
+        final File localFile = new File(path);
+        if (!localFile.exists() || localFile.length() <= 0) {
+            FileLog.e("kgram file send file missing " + path);
+            return false;
+        }
+        final String me = KgramSession.userID(ctx);
+        final long dialogId = params.peer;
+        final boolean isGroup = dialogId < 0;
+        final String peer = isGroup ? null : openImId(dialogId);
+        final String groupID = isGroup ? KgramGroupIds.groupIdForDialog(ctx, dialogId) : null;
+        if (isGroup && (groupID == null || groupID.length() == 0)) {
+            return false;
+        }
+        final String nick = KgramSession.nickname(ctx);
+        final int localId = localMsgId.getAndDecrement();
+        final String clientMsgID = java.util.UUID.randomUUID().toString();
+        pendingLocalClientMsg.put(localId, clientMsgID);
+        pendingClientLocalId.put(clientMsgID, localId);
+
+        final String fileName = fileNameFromParams(params, path);
+        final String mime = (params.document != null && params.document.mime_type != null
+                && params.document.mime_type.length() > 0)
+                ? params.document.mime_type
+                : KgramMediaPolicy.mimeTypeForFileName(fileName);
+        final String fileType = KgramMediaPolicy.fileTypeLabel(fileName, mime);
+
+        OpenIMImClient.ChatMessage pending = new OpenIMImClient.ChatMessage();
+        pending.sendID = me;
+        pending.recvID = peer;
+        pending.clientMsgID = clientMsgID;
+        pending.contentType = OpenIMProtoLite.CONTENT_FILE;
+        pending.fileUrl = path; // local until upload finishes
+        pending.fileName = fileName;
+        pending.fileSize = localFile.length();
+        pending.fileType = fileType;
+        pending.text = KgramMediaPolicy.FILE_PLACEHOLDER;
+        pending.sendTime = System.currentTimeMillis();
+        MessageObject mo = messageObjectFromChatMessage(account, me, isGroup ? groupID : peer,
+                dialogId, isGroup, pending, localId, true, true);
+        mo.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SENDING;
+        mo.messageOwner.attachPath = path;
+        mo.attachPathExists = true;
+        mo.mediaExists = true;
+        ArrayList<MessageObject> arr = new ArrayList<>();
+        arr.add(mo);
+        MessagesController.getInstance(account).dialogMessage.put(dialogId, arr);
+        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.didReceiveNewMessages, dialogId, arr, false, 0);
+
+        final String token = KgramSession.imToken(ctx);
+        ensureWebSocket();
+        Runnable doSend = () -> {
+            String objectName = (me != null ? me : "user") + "/file_" + System.currentTimeMillis() + "_" + fileName;
+            OpenIMImClient.uploadFileAsync(localFile, objectName, mime, token, up -> {
+                if (up == null || !up.ok() || up.data == null || up.data.length() == 0) {
+                    AndroidUtilities.runOnUIThread(() -> {
+                        clearPendingMaps(localId, clientMsgID);
+                        mo.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+                        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.messageSendError, localId);
+                        FileLog.e("kgram file upload fail " + (up == null ? "null" : up.errCode + "/" + up.errMsg));
+                        try {
+                            Toast.makeText(ctx, "文件上传失败", Toast.LENGTH_SHORT).show();
+                        } catch (Throwable ignore) {
+                        }
+                    });
+                    return;
+                }
+                final String url = up.data;
+                String contentJson = KgramMediaPolicy.buildFileContentJson(url, fileName, localFile.length(), fileType);
+                OpenIMImClient.sendFileAsync(token, me, peer, groupID, nick, contentJson, clientMsgID, result -> AndroidUtilities.runOnUIThread(() -> {
+                    handleSendTextResult(account, ctx, me, peer, groupID, dialogId, isGroup, localId, clientMsgID,
+                            KgramMediaPolicy.FILE_PLACEHOLDER, mo.messageOwner, result);
+                    if (result != null && result.ok()) {
+                        pending.fileUrl = url;
+                        pending.contentJson = contentJson;
+                        attachFileMedia(mo.messageOwner, url, fileName, localFile.length(), mime);
+                        mo.messageOwner.attachPath = path;
+                        mo.attachPathExists = true;
+                        mo.mediaExists = true;
+                    }
+                }));
+            });
+        };
+        if (isGroup) {
+            doSend.run();
+            return true;
+        }
+        // friendVerify stays on for 1:1 files, same as text / picture / voice. No import_friend.
+        OpenIMImClient.isFriendAsync(me, peer, token, friendRes -> {
+            boolean mutual = friendRes != null && friendRes.ok() && friendRes.data != null
+                    && KgramSendPolicy.mayAttemptTextSend(friendRes.data.mutual())
+                    && KgramMediaPolicy.maySendFile(friendRes.data.mutual());
+            if (!mutual) {
+                final int failCode = (friendRes != null && !friendRes.ok() && friendRes.errCode != 0)
+                        ? friendRes.errCode
+                        : KgramSendPolicy.ERR_NOT_PEERS_FRIEND;
+                OpenIMImClient.requestFriendAsync(peer, token, reqRes -> AndroidUtilities.runOnUIThread(() -> {
+                    clearPendingMaps(localId, clientMsgID);
+                    boolean requested = reqRes != null && reqRes.ok();
+                    String userMsg = failCode == KgramSendPolicy.ERR_NOT_PEERS_FRIEND
+                            ? KgramSendPolicy.notFriendUserMessage(requested)
+                            : ("Cannot send (" + failCode + ")");
+                    FileLog.e("kgram file send blocked peer=" + peer + " " + userMsg);
+                    mo.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+                    NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.messageSendError, localId);
+                    try {
+                        Toast.makeText(ctx, userMsg, Toast.LENGTH_LONG).show();
+                    } catch (Throwable ignore) {
+                    }
+                }));
+                return;
+            }
+            doSend.run();
+        });
+        return true;
+    }
+
     private static void handleSendTextResult(int account, Context ctx, String me, String peer, String groupID,
                                              long dialogId, boolean isGroup, int localId, String clientMsgID,
                                              String textMsg, TLRPC.TL_message local,
@@ -1792,6 +1969,52 @@ public final class KgramTgBridge {
         return null;
     }
 
+    private static boolean isFileMessage(OpenIMImClient.ChatMessage m) {
+        if (m == null) return false;
+        if (KgramMediaPolicy.isFile(m.contentType)) return true;
+        return m.fileUrl != null && m.fileUrl.length() > 0;
+    }
+
+    private static String fileUrlOf(OpenIMImClient.ChatMessage m) {
+        if (m == null) return null;
+        if (m.fileUrl != null && m.fileUrl.length() > 0) return m.fileUrl;
+        if (m.contentJson != null && m.contentJson.length() > 0 && KgramMediaPolicy.isFile(m.contentType)) {
+            return KgramMediaPolicy.parseFile(m.contentJson).url;
+        }
+        return null;
+    }
+
+    /**
+     * Attach a Telegram document (TL_messageMediaDocument, not a voice note) for OpenIM FileElem.
+     */
+    private static void attachFileMedia(TLRPC.TL_message msg, String url, String fileName, long size, String mimeType) {
+        if (msg == null) {
+            return;
+        }
+        msg.message = KgramMediaPolicy.FILE_PLACEHOLDER;
+        String key = url != null && url.length() > 0 ? url : ("file_" + msg.id);
+        TLRPC.TL_document doc = new TLRPC.TL_document();
+        doc.id = Math.abs((long) key.hashCode());
+        if (doc.id == 0) doc.id = 1;
+        doc.dc_id = Integer.MIN_VALUE;
+        doc.date = msg.date;
+        if (mimeType == null || mimeType.length() == 0) {
+            mimeType = KgramMediaPolicy.mimeTypeForFileName(fileName);
+        }
+        doc.mime_type = mimeType;
+        doc.size = size > 0 ? size : 0;
+        doc.file_reference = new byte[0];
+        TLRPC.TL_documentAttributeFilename fn = new TLRPC.TL_documentAttributeFilename();
+        fn.file_name = (fileName != null && fileName.length() > 0) ? fileName : ("file_" + doc.id);
+        doc.attributes.add(fn);
+        TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
+        media.document = doc;
+        media.flags |= 1; // document present
+        msg.media = media;
+        msg.flags |= TLRPC.MESSAGE_FLAG_HAS_MEDIA;
+    }
+
+
     /**
      * Attach a Telegram voice-note document (TL_messageMediaDocument + voice audio attribute)
      * for an OpenIM SoundElem. The audio itself is fetched by {@link #scheduleVoiceDownloadTl}.
@@ -1870,6 +2093,8 @@ public final class KgramTgBridge {
             text = "";
         } else if (isPictureMessage(m)) {
             text = KgramMediaPolicy.PICTURE_PLACEHOLDER;
+        } else if (isFileMessage(m)) {
+            text = KgramMediaPolicy.FILE_PLACEHOLDER;
         }
         TLRPC.TL_message msg;
         if (group) {
@@ -1885,6 +2110,19 @@ public final class KgramTgBridge {
                     m != null ? m.voiceDurationSec : 0,
                     m != null ? m.voiceSize : 0,
                     m != null ? m.voiceType : null);
+        } else if (isFileMessage(m)) {
+            String url = fileUrlOf(m);
+            String fname = m != null ? m.fileName : null;
+            long fsize = m != null ? m.fileSize : 0;
+            String mime = KgramMediaPolicy.mimeTypeForFileName(fname);
+            if (m != null && m.fileType != null && m.fileType.contains("/")) {
+                mime = m.fileType;
+            }
+            attachFileMedia(msg, url, fname, fsize, mime);
+            if (account >= 0 && url != null && url.length() > 0
+                    && (url.startsWith("http://") || url.startsWith("https://"))) {
+                scheduleFileDownloadTl(account, msg, url, null);
+            }
         } else if (isPictureMessage(m)) {
             String url = pictureUrlOf(m);
             attachPictureMedia(msg, url,
@@ -1906,6 +2144,13 @@ public final class KgramTgBridge {
             String vurl = voiceUrlOf(m);
             if (vurl != null && (vurl.startsWith("http://") || vurl.startsWith("https://"))) {
                 scheduleVoiceDownloadTl(account, msg, vurl, mo);
+            }
+            return mo;
+        }
+        if (isFileMessage(m)) {
+            String furl = fileUrlOf(m);
+            if (furl != null && (furl.startsWith("http://") || furl.startsWith("https://"))) {
+                scheduleFileDownloadTl(account, msg, furl, mo);
             }
             return mo;
         }
@@ -1939,6 +2184,57 @@ public final class KgramTgBridge {
                     }
                     if (!downloadUrlToFile(url, dest)) {
                         FileLog.e("kgram voice download fail " + url);
+                        return;
+                    }
+                }
+                final String path = dest.getAbsolutePath();
+                AndroidUtilities.runOnUIThread(() -> {
+                    try {
+                        msg.attachPath = path;
+                        if (mo != null) {
+                            mo.attachPathExists = true;
+                            mo.mediaExists = true;
+                            mo.checkMediaExistance();
+                            ArrayList<MessageObject> arr = new ArrayList<>();
+                            arr.add(mo);
+                            NotificationCenter.getInstance(account).postNotificationName(
+                                    NotificationCenter.replaceMessagesObjects, mo.getDialogId(), arr, false);
+                        }
+                        NotificationCenter.getInstance(account).postNotificationName(
+                                NotificationCenter.updateMessageMedia, msg);
+                    } catch (Throwable t) {
+                        FileLog.e(t);
+                    }
+                });
+            } catch (Throwable t) {
+                FileLog.e(t);
+            }
+        });
+    }
+
+
+    /** Download an OpenIM file URL into the FileLoader document path. */
+    private static void scheduleFileDownloadTl(int account, TLRPC.TL_message msg, String url, MessageObject mo) {
+        if (msg == null || url == null || url.length() == 0) {
+            return;
+        }
+        if (!(url.startsWith("http://") || url.startsWith("https://"))) {
+            return;
+        }
+        Utilities.globalQueue.postRunnable(() -> {
+            try {
+                File dest = FileLoader.getInstance(account).getPathToMessage(msg);
+                if (dest == null || dest.getPath() == null || dest.getPath().length() == 0) {
+                    return;
+                }
+                if (!dest.exists() || dest.length() == 0) {
+                    File parent = dest.getParentFile();
+                    if (parent != null && !parent.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        parent.mkdirs();
+                    }
+                    if (!downloadUrlToFile(url, dest)) {
+                        FileLog.e("kgram file download fail " + url);
                         return;
                     }
                 }
@@ -2339,6 +2635,7 @@ public final class KgramTgBridge {
                     if (KgramMediaPolicy.isVoice(pm.contentType)
                             || (pm.contentType != OpenIMProtoLite.CONTENT_TEXT
                                 && !KgramMediaPolicy.isPicture(pm.contentType)
+                                && !KgramMediaPolicy.isFile(pm.contentType)
                                 && KgramMediaPolicy.looksLikeVoiceJson(pm.content))) {
                         cm.contentType = OpenIMProtoLite.CONTENT_VOICE;
                         cm.contentJson = pm.content;
@@ -2348,6 +2645,18 @@ public final class KgramTgBridge {
                         cm.voiceSize = v.dataSize;
                         cm.voiceType = v.soundType;
                         cm.text = KgramMediaPolicy.VOICE_PLACEHOLDER;
+                    } else if (KgramMediaPolicy.isFile(pm.contentType)
+                            || (pm.contentType != OpenIMProtoLite.CONTENT_TEXT
+                                && !KgramMediaPolicy.isPicture(pm.contentType)
+                                && KgramMediaPolicy.looksLikeFileJson(pm.content))) {
+                        cm.contentType = OpenIMProtoLite.CONTENT_FILE;
+                        cm.contentJson = pm.content;
+                        KgramMediaPolicy.FileMsg f = KgramMediaPolicy.parseFile(pm.content);
+                        cm.fileUrl = f.url;
+                        cm.fileName = f.fileName;
+                        cm.fileSize = f.fileSize;
+                        cm.fileType = f.fileType;
+                        cm.text = KgramMediaPolicy.FILE_PLACEHOLDER;
                     } else if (KgramMediaPolicy.isPicture(pm.contentType) || KgramMediaPolicy.looksLikePictureJson(pm.content)) {
                         cm.contentType = OpenIMProtoLite.CONTENT_PICTURE;
                         cm.contentJson = pm.content;
@@ -2364,6 +2673,8 @@ public final class KgramTgBridge {
                     }
                     // LiveKit 1:1 invite: alert callee; rewrite bubble text.
                     if (!KgramMediaPolicy.isPicture(cm.contentType)
+                            && !KgramMediaPolicy.isFile(cm.contentType)
+                            && !KgramMediaPolicy.isVoice(cm.contentType)
                             && KgramLiveKitPolicy.isInviteText(cm.text) && pm.sendID != null && !pm.sendID.equals(me)) {
                         KgramLiveKitPolicy.Invite inv = KgramLiveKitPolicy.parseInvite(cm.text);
                         if (inv.ok) {
@@ -2371,6 +2682,8 @@ public final class KgramTgBridge {
                         }
                         cm.text = KgramLiveKitPolicy.displayInviteText(inv.video);
                     } else if (!KgramMediaPolicy.isPicture(cm.contentType)
+                            && !KgramMediaPolicy.isFile(cm.contentType)
+                            && !KgramMediaPolicy.isVoice(cm.contentType)
                             && KgramLiveKitPolicy.isInviteText(cm.text)) {
                         KgramLiveKitPolicy.Invite inv = KgramLiveKitPolicy.parseInvite(cm.text);
                         cm.text = KgramLiveKitPolicy.displayInviteText(inv.video);
