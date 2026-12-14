@@ -132,6 +132,11 @@ public class LogoutActivity extends BaseFragment {
         listView.setAdapter(listAdapter);
         listView.setOnItemClickListener((view, position, x, y) -> {
             if (position == addAccountRow) {
+                if (!org.telegram.messenger.kgram.KgramAccountPolicy.allowAddAccount()) {
+                    org.telegram.messenger.kgram.KgramUnavailable.showMessage(
+                            org.telegram.messenger.kgram.KgramAccountPolicy.blockedMessage());
+                    return;
+                }
                 int freeAccounts = 0;
                 Integer availableAccount = null;
                 for (int a = UserConfig.MAX_ACCOUNT_COUNT - 1; a >= 0; a--) {
