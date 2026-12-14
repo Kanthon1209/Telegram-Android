@@ -30758,7 +30758,7 @@ public class ChatActivity extends BaseFragment implements
             if (org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH && dialog_id > 0) {
                 org.telegram.messenger.kgram.KgramTgBridge.watchDialogForReadReceipts(dialog_id, true);
                 try {
-                    getConnectionsManager().forceOpenImUiConnected();
+                    getConnectionsManager().refreshOpenImConnectionState();
                 } catch (Throwable ignore2) {
                 }
                 if (actionBar != null) {

@@ -90,20 +90,30 @@ public final class KgramTgBridge {
         @Override
         public void onConnected() {
             FileLog.d("kgram bridge ws connected");
-            try {
-                // Refresh title overlays that listen for connection state.
-                NotificationCenter.getInstance(UserConfig.selectedAccount)
-                        .postNotificationName(NotificationCenter.didUpdateConnectionState);
-            } catch (Throwable t) {
-                FileLog.e(t);
-            }
+            refreshOpenImConnectionUi();
         }
 
         @Override
         public void onDisconnected(String reason) {
             FileLog.d("kgram bridge ws disconnected " + reason);
+            refreshOpenImConnectionUi();
+        }
+
+        @Override
+        public void onConnectionPhase(KgramConnectionPolicy.Phase phase) {
+            refreshOpenImConnectionUi();
         }
     };
+
+    /** Push the live socket phase + radio into the account the UI is showing. */
+    private static void refreshOpenImConnectionUi() {
+        try {
+            org.telegram.tgnet.ConnectionsManager.getInstance(UserConfig.selectedAccount)
+                    .refreshOpenImConnectionState();
+        } catch (Throwable t) {
+            FileLog.e(t);
+        }
+    }
 
     public static boolean enabled(Context ctx) {
         return KgramServerConfig.USE_OPENIM_AUTH && ctx != null && KgramSession.hasSession(ctx);
@@ -119,10 +129,6 @@ public final class KgramTgBridge {
     public static void activateFromSession(Context ctx) {
         if (!KgramServerConfig.USE_OPENIM_AUTH || ctx == null || !KgramSession.hasSession(ctx)) {
             return;
-        }
-        try {
-            org.telegram.tgnet.ConnectionsManager.getInstance(UserConfig.selectedAccount).forceOpenImUiConnected();
-        } catch (Throwable ignore) {
         }
         int account = UserConfig.selectedAccount;
         UserConfig uc = UserConfig.getInstance(account);

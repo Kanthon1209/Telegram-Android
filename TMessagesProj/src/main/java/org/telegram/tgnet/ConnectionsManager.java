@@ -31,7 +31,9 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.BaseController;
 import org.telegram.messenger.BuildVars;
+import org.telegram.messenger.kgram.KgramConnectionPolicy;
 import org.telegram.messenger.kgram.KgramServerConfig;
+import org.telegram.messenger.kgram.OpenIMWebSocket;
 import org.telegram.messenger.CaptchaController;
 import org.telegram.messenger.EmuDetector;
 import org.telegram.messenger.FileLoadOperation;
@@ -221,7 +223,8 @@ public class ConnectionsManager extends BaseController {
         super(instance);
         connectionState = native_getConnectionState(currentAccount);
         if (kgramBlocksTelegramDc()) {
-            connectionState = ConnectionStateConnected;
+            // Do not inherit MTProto WaitingForNetwork. Idle socket paints no overlay.
+            connectionState = openImUiState();
             isUpdating = false;
         }
         String deviceModel;
@@ -675,10 +678,10 @@ public class ConnectionsManager extends BaseController {
     }
 
     public int getConnectionState() {
-        // kgram OpenIM-only: MTProto is intentionally paused, but UI should not show
-        // "Waiting for network" / Connecting / Updating — OpenIM REST/WS is the real transport.
+        // OpenIM: the field is maintained by refreshOpenImConnectionState.
+        // Do not fold in MTProto isUpdating, and do not force Connected.
         if (kgramBlocksTelegramDc()) {
-            return ConnectionStateConnected;
+            return connectionState;
         }
         if (connectionState == ConnectionStateConnected && isUpdating) {
             return ConnectionStateUpdating;
@@ -686,18 +689,58 @@ public class ConnectionsManager extends BaseController {
         return connectionState;
     }
 
-    /** Force Java+UI connection state to Connected and notify listeners (OpenIM mode). */
-    public void forceOpenImUiConnected() {
+    /**
+     * Re-read the OpenIM socket phase and device network, then publish
+     * {@link KgramConnectionPolicy}. A paused MTProto stack cannot force Connected.
+     */
+    public void refreshOpenImConnectionState() {
         if (!kgramBlocksTelegramDc()) {
             return;
         }
-        final boolean changed = connectionState != ConnectionStateConnected || isUpdating;
-        connectionState = ConnectionStateConnected;
+        applyOpenImConnectionState(openImNetworkOnline(), openImPhase());
+    }
+
+    /**
+     * @deprecated previously forced Connected. Now refreshes the real OpenIM
+     * state so callers cannot hide a gateway outage.
+     */
+    public void forceOpenImUiConnected() {
+        refreshOpenImConnectionState();
+    }
+
+    private static boolean openImNetworkOnline() {
+        try {
+            return KgramConnectionPolicy.effectiveOnline(
+                    ApplicationLoader.isNetworkOnline(),
+                    ApplicationLoader.isNetworkOnlineFast());
+        } catch (Throwable ignore) {
+            return true;
+        }
+    }
+
+    private static KgramConnectionPolicy.Phase openImPhase() {
+        try {
+            KgramConnectionPolicy.Phase phase = OpenIMWebSocket.getInstance().phase();
+            return phase != null ? phase : KgramConnectionPolicy.Phase.IDLE;
+        } catch (Throwable ignore) {
+            return KgramConnectionPolicy.Phase.IDLE;
+        }
+    }
+
+    private int openImUiState() {
+        return KgramConnectionPolicy.uiState(openImNetworkOnline(), openImPhase());
+    }
+
+    private void applyOpenImConnectionState(boolean networkOnline, KgramConnectionPolicy.Phase phase) {
+        int next = KgramConnectionPolicy.uiState(networkOnline, phase);
+        final boolean changed = connectionState != next || isUpdating;
+        connectionState = next;
         isUpdating = false;
         if (!changed) {
             return;
         }
-        AndroidUtilities.runOnUIThread(() -> AccountInstance.getInstance(currentAccount)
+        final int account = currentAccount;
+        AndroidUtilities.runOnUIThread(() -> AccountInstance.getInstance(account)
                 .getNotificationCenter()
                 .postNotificationName(NotificationCenter.didUpdateConnectionState));
     }
@@ -715,8 +758,7 @@ public class ConnectionsManager extends BaseController {
                 native_pauseNetwork(currentAccount);
             } catch (Throwable ignore) {
             }
-            connectionState = ConnectionStateConnected;
-            isUpdating = false;
+            refreshOpenImConnectionState();
             return;
         }
         byte selectedStrategy = getIpStrategy();
@@ -774,8 +816,9 @@ public class ConnectionsManager extends BaseController {
             packageId = "";
         }
 
-        // OpenIM-only: init native structs, pause MTProto sockets, but keep Java UI state Connected.
+        // OpenIM-only: init native structs and pause MTProto sockets.
         // Do NOT mark native network unavailable — that floods WaitingForNetwork into UI listeners.
+        // Java UI state comes from the OpenIM socket, not from a forced Connected.
         boolean networkOnlineForInit = ApplicationLoader.isNetworkOnline();
         native_init(currentAccount, version, layer, apiId, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, logPath, regId, cFingerprint, installer, packageId, timezoneOffset, userId, userPremium, enablePushConnection, networkOnlineForInit, ApplicationLoader.getCurrentNetworkType(), SharedConfig.measureDevicePerformanceClass());
         if (kgramBlocksTelegramDc()) {
@@ -783,11 +826,7 @@ public class ConnectionsManager extends BaseController {
                 native_pauseNetwork(currentAccount);
             } catch (Throwable ignore) {
             }
-            connectionState = ConnectionStateConnected;
-            isUpdating = false;
-            AndroidUtilities.runOnUIThread(() -> AccountInstance.getInstance(currentAccount)
-                    .getNotificationCenter()
-                    .postNotificationName(NotificationCenter.didUpdateConnectionState));
+            refreshOpenImConnectionState();
             return;
         }
         checkConnection();
@@ -913,8 +952,7 @@ public class ConnectionsManager extends BaseController {
                     native_pauseNetwork(currentAccount);
                 } catch (Throwable ignore) {
                 }
-                connectionState = ConnectionStateConnected;
-                isUpdating = false;
+                refreshOpenImConnectionState();
             } else {
                 native_resumeNetwork(currentAccount, false);
             }
@@ -955,10 +993,14 @@ public class ConnectionsManager extends BaseController {
     }
 
     public static void onConnectionStateChanged(final int state, final int currentAccount) {
+        if (kgramBlocksTelegramDc()) {
+            // Paused MTProto reports WaitingForNetwork with no radio outage.
+            // OpenIMWebSocket phase owns the UI state; do not overwrite it and
+            // do not notify, or the title flickers "waiting for network".
+            return;
+        }
         AndroidUtilities.runOnUIThread(() -> {
-            // Ignore native offline/connecting while OpenIM mode owns the transport.
-            int uiState = kgramBlocksTelegramDc() ? ConnectionStateConnected : state;
-            getInstance(currentAccount).connectionState = uiState;
+            getInstance(currentAccount).connectionState = state;
             AccountInstance.getInstance(currentAccount).getNotificationCenter().postNotificationName(NotificationCenter.didUpdateConnectionState);
         });
     }
@@ -1173,13 +1215,8 @@ public class ConnectionsManager extends BaseController {
 
     public void setIsUpdating(final boolean value) {
         AndroidUtilities.runOnUIThread(() -> {
-            // OpenIM: never surface "Updating..." from MTProto getDifference.
+            // MTProto getDifference must not clobber the OpenIM socket state.
             if (kgramBlocksTelegramDc()) {
-                if (isUpdating) {
-                    isUpdating = false;
-                    connectionState = ConnectionStateConnected;
-                    AccountInstance.getInstance(currentAccount).getNotificationCenter().postNotificationName(NotificationCenter.didUpdateConnectionState);
-                }
                 return;
             }
             if (isUpdating == value) {

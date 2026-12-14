@@ -3127,14 +3127,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
 
     @Override
     public void setTitleOverlayText(String title, int titleId, Runnable action) {
-        // kgram OpenIM: drop MTProto connection overlays on dialogs title / stories subtitle.
+        // OpenIM has no Telegram proxy. Waiting / Connecting / Updating stay visible.
         if (org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH
-                && titleId != 0
-                && (titleId == R.string.WaitingForNetwork
-                || titleId == R.string.Connecting
-                || titleId == R.string.Updating
-                || titleId == R.string.ConnectingToProxy
-                || titleId == R.string.ConnectingToProxyWithDots)) {
+                && (titleId == R.string.ConnectingToProxy || titleId == R.string.ConnectingToProxyWithDots)) {
             title = null;
             titleId = 0;
             action = null;

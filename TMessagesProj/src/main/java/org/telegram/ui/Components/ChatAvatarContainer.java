@@ -1534,9 +1534,7 @@ public class ChatAvatarContainer extends FrameLayout implements FactorAnimator.T
             if (parentFragment.getChatMode() == ChatActivity.MODE_SAVED) {
                 NotificationCenter.getInstance(currentAccount).addWeakObserver(this, NotificationCenter.savedMessagesDialogsUpdate);
             }
-            currentConnectionState = KgramServerConfig.USE_OPENIM_AUTH
-                    ? ConnectionsManager.ConnectionStateConnected
-                    : ConnectionsManager.getInstance(currentAccount).getConnectionState();
+            currentConnectionState = ConnectionsManager.getInstance(currentAccount).getConnectionState();
             updateCurrentConnectionState();
         }
         if (emojiStatusDrawable != null) {
@@ -1568,9 +1566,7 @@ public class ChatAvatarContainer extends FrameLayout implements FactorAnimator.T
     @Override
     public void didReceivedNotification(int id, int account, Object... args) {
         if (id == NotificationCenter.didUpdateConnectionState) {
-            int state = KgramServerConfig.USE_OPENIM_AUTH
-                    ? ConnectionsManager.ConnectionStateConnected
-                    : ConnectionsManager.getInstance(currentAccount).getConnectionState();
+            int state = ConnectionsManager.getInstance(currentAccount).getConnectionState();
             if (currentConnectionState != state) {
                 currentConnectionState = state;
                 updateCurrentConnectionState();
@@ -1590,9 +1586,9 @@ public class ChatAvatarContainer extends FrameLayout implements FactorAnimator.T
 
     private void updateCurrentConnectionState() {
         String title = null;
-        // kgram OpenIM: never replace chat subtitle with MTProto Waiting/Connecting/Updating.
-        if (KgramServerConfig.USE_OPENIM_AUTH) {
-            currentConnectionState = ConnectionsManager.ConnectionStateConnected;
+        if (org.telegram.messenger.kgram.KgramConnectionPolicy.suppressTitleOverlay(
+                KgramServerConfig.USE_OPENIM_AUTH, currentConnectionState)) {
+            // leave title null and restore the chat subtitle
         } else if (currentConnectionState == ConnectionsManager.ConnectionStateWaitingForNetwork) {
             title = getString(R.string.WaitingForNetwork);
         } else if (currentConnectionState == ConnectionsManager.ConnectionStateConnecting) {

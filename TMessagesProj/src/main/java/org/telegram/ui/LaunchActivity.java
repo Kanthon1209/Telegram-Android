@@ -8548,17 +8548,13 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         String title = null;
         int titleId = 0;
         Runnable action = null;
-        // kgram OpenIM: never paint Waiting/Connecting/Updating over Dialogs/Chat titles.
-        if (org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH) {
-            currentConnectionState = ConnectionsManager.ConnectionStateConnected;
-            try {
-                ConnectionsManager.getInstance(currentAccount).forceOpenImUiConnected();
-            } catch (Throwable ignore) {
-            }
+        currentConnectionState = ConnectionsManager.getInstance(account).getConnectionState();
+        // Proxy chrome opens the Telegram proxy list and does not describe the gateway.
+        if (org.telegram.messenger.kgram.KgramConnectionPolicy.suppressTitleOverlay(
+                org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH, currentConnectionState)) {
             actionBarLayout.setTitleOverlayText(null, 0, null);
             return;
         }
-        currentConnectionState = ConnectionsManager.getInstance(currentAccount).getConnectionState();
         if (currentConnectionState == ConnectionsManager.ConnectionStateWaitingForNetwork) {
             title = "WaitingForNetwork";
             titleId = R.string.WaitingForNetwork;
@@ -8572,7 +8568,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             title = "Connecting";
             titleId = R.string.Connecting;
         }
-        if (currentConnectionState == ConnectionsManager.ConnectionStateConnecting || currentConnectionState == ConnectionsManager.ConnectionStateConnectingToProxy) {
+        if (!org.telegram.messenger.kgram.KgramServerConfig.USE_OPENIM_AUTH
+                && (currentConnectionState == ConnectionsManager.ConnectionStateConnecting
+                || currentConnectionState == ConnectionsManager.ConnectionStateConnectingToProxy)) {
             action = () -> {
                 BaseFragment lastFragment = null;
                 if (AndroidUtilities.isTablet()) {
